@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  headless:
+    name: Formatting and headless tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check workspace formatting
+        run: cargo fmt --all -- --check
+      - name: Test lente-kube
+        run: cargo test --locked -p lente-kube
+
+  desktop:
+    name: Clippy and Linux desktop release
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install and verify GPUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libfontconfig-dev libxcb1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev
+          pkg-config --print-errors --exists fontconfig freetype2 xcb xkbcommon xkbcommon-x11
+      - name: Lint workspace with Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Build locked desktop release
+        run: cargo build --locked --release -p lente --bin lente
+
+  dependencies:
+    name: Linux dependency policy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-deny
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=cargo-deny-0.22.2-x86_64-unknown-linux-musl.tar.gz
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.2/$archive"
+          echo "9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf  $archive" | sha256sum -c
+          tar -xzf "$archive" --strip-components=1 "${archive%.tar.gz}/cargo-deny"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Check locked Linux advisories, licenses and sources
+        run: cargo deny --locked check --show-stats advisories licenses sources
