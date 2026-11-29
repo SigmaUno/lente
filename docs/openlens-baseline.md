@@ -31,8 +31,59 @@ Source paths below are relative to `packages/core/src/` unless shown as `open-le
 
 ## Runtime verification
 
-The exact revision checked out successfully in a temporary Linux x86_64 directory. The pinned README describes a Node 20 build on Apple Silicon macOS. The application manifest requires Node `>=16 <17`, and the pinned CI uses Node `16.x` with npm `^9.6.7`. The local host had Node `26.12.0` and npm `11.19.1`. An offline `npm ci --dry-run --ignore-scripts --engine-strict` with an empty cache stopped at `ENOTCACHED` for `@ogre-tools/test-utils`. The legacy app and tests remain unverified.
+The offline preflight on Linux x86_64 used host Node `26.12.0` and npm `11.19.1`. With an empty cache, `npm ci --dry-run --offline --ignore-scripts --engine-strict --cache /tmp/lente-openlens-npm-cache --no-audit --no-fund` stopped at `ENOTCACHED` for `@ogre-tools/test-utils`.
 
-For runtime comparison, reproduce the pinned CI install and workspace build with Node 16 and npm 9 in an isolated environment. Start with the core kubeconfig and log tests. For the cluster pages integration test, use the pinned CI’s Electron and Minikube setup with a disposable cluster. Treat the README’s Node 20/macOS path as a separate build to check. The Rust foundation does not require the legacy app to run.
+The follow-up used a fresh temporary copy of the pinned revision, a temporary home and npm cache, and Node `16.20.2` with npm `9.9.4`. These versions match the `16.x` and `^9.6.7` ranges in the pinned `.github/workflows/test.yml` unit job. The commands below use `$run` for the temporary directory and `$ref` for a local checkout of the pinned revision. The npm registry downloads ran with network approval.
+
+```sh
+run=$(mktemp -d /tmp/lente-openlens-runtime.XXXXXXXX)
+mkdir -p "$run/source" "$run/runtime-home" "$run/toolchain/node" "$run/toolchain/npm"
+git -C "$ref" archive 2ee91e92921953366283bc427dc5db39dd425b8b | tar -xf - -C "$run/source"
+curl -fsS --connect-timeout 5 --max-time 20 -o "$run/node.tgz" \
+  https://registry.npmjs.org/node-linux-x64/-/node-linux-x64-16.20.2.tgz
+curl -fsS --connect-timeout 5 --max-time 20 -o "$run/npm.tgz" \
+  https://registry.npmjs.org/npm/-/npm-9.9.4.tgz
+tar -xzf "$run/node.tgz" --strip-components=1 -C "$run/toolchain/node"
+tar -xzf "$run/npm.tgz" --strip-components=1 -C "$run/toolchain/npm"
+ln -s ../../npm/bin/npm-cli.js "$run/toolchain/node/bin/npm"
+
+isolated() {
+  env -i PATH="$run/toolchain/node/bin:/usr/bin:/bin" HOME="$run/runtime-home" \
+    CI=true npm_config_cache="$run/npm-cache" "$@"
+}
+
+cd "$run/source"
+isolated node --version
+isolated npm --version
+isolated env npm_config_fetch_retries=0 npm_config_fetch_timeout=15000 \
+  timeout 35s npm ci --ignore-scripts --no-audit --no-fund
+```
+
+The sandboxed install exited `1` with `request to https://registry.npmjs.org/@ogre-tools%2ftest-utils failed, reason: getaddrinfo EAI_AGAIN registry.npmjs.org`. The approved retry added 2,649 packages in 27 seconds with lifecycle scripts disabled. A focused Jest run before the workspace build reached all five suite entry points but ran zero tests. Each suite stopped in `src/jest.setup.tsx` with `Cannot find module '@k8slens/tooltip' from 'src/jest.setup.tsx'`.
+
+The root `postinstall` linked the workspaces, and the build exited `0` across 48 projects with concurrency capped at two. The kubectl versions workspace fetched release metadata from `dl.k8s.io` during its prebuild despite npm’s offline setting. The regenerated release table stayed in the temporary copy.
+
+```sh
+git clone --local --no-hardlinks "$ref" "$run/source-metadata"
+git -C "$run/source-metadata" checkout --detach 2ee91e92921953366283bc427dc5db39dd425b8b
+mv "$run/source-metadata/.git" "$run/source/.git"
+isolated env npm_config_offline=true npm run postinstall
+isolated env npm_config_offline=true NX_DAEMON=false NX_NO_CLOUD=true \
+  timeout 240s npm run build -- --ignore open-lens --concurrency 2 > "$run/build.log" 2>&1
+```
+
+Once the workspace dependencies were built, all five focused suites passed. A repeat after the full workspace build exited `0` under Node `16.20.2` and npm `9.9.4`. Jest reported **5 suites passed and 47 tests passed** in 5.579 seconds. The command used the core workspace’s Jest configuration and ran the five files serially.
+
+```sh
+isolated env npm_config_offline=true timeout 120s npm run test:unit --workspace=@k8slens/core -- \
+  --runInBand --runTestsByPath \
+  src/main/__test__/kubeconfig-manager.test.ts \
+  src/main/catalog-sources/__test__/kubeconfig-sync.test.ts \
+  src/main/__test__/kube-auth-proxy.test.ts \
+  src/renderer/components/dock/logs/__test__/log-store.test.ts \
+  src/renderer/components/dock/logs/__test__/container-logs.test.ts
+```
+
+The README’s Node 20 build targets Apple Silicon macOS and was skipped on this Linux x86_64 host. The Electron and Minikube integration job was outside the focused unit run.
 
 Tusk serves as a native Rust and GPUI reference for keyboard navigation, virtualized lists, locked builds, and Arch packaging. Lente uses its own application layout and will establish compatible GPUI dependencies in [#3](https://github.com/SigmaUno/lente/issues/3).
