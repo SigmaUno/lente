@@ -1,10 +1,10 @@
-[package]
-name = "lente"
+[workspace]
+members = ["crates/lente-app", "crates/lente-kube"]
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
 publish = false
-
-[dependencies]
-gpui-kit = "=0.6.6"

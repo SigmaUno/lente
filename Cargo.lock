@@ -3616,6 +3616,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "lente-kube"
+version = "0.1.0"
+
+[[package]]
 name = "libbz2-rs-sys"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
