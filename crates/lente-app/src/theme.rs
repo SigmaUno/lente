@@ -24,7 +24,7 @@ pub(crate) struct Palette {
 }
 
 impl Palette {
-    fn fallback(mode: ThemeMode) -> Self {
+    pub(crate) fn fallback(mode: ThemeMode) -> Self {
         match mode {
             ThemeMode::Light => Self {
                 mode,
