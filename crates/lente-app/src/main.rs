@@ -1,8 +1,13 @@
+mod theme;
+
 use gpui_kit::assets::AllAssets;
-use gpui_kit::component::{Root, button::Button};
+use gpui_kit::component::{
+    ActiveTheme, Root, Theme as KitTheme, ThemeMode as KitMode, button::Button,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
+use theme::{Palette, REFRESH_INTERVAL, Theme, ThemeMode};
 
 const INITIAL_ROWS: usize = 100_000;
 const ROWS_PER_TICK: usize = 100;
@@ -18,12 +23,42 @@ struct Smoke {
     selected: usize,
     picking: bool,
     status: String,
+    _theme_refresh: Task<()>,
 }
 
 impl Smoke {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle().tab_stop(true);
         focus.focus(window, cx);
+        let fallback_mode = match KitMode::from(window.appearance()) {
+            KitMode::Light => ThemeMode::Light,
+            KitMode::Dark => ThemeMode::Dark,
+        };
+        let fallback = Palette::fallback(fallback_mode);
+        apply_palette(fallback, cx);
+        let executor = cx.background_executor().clone();
+        let theme_refresh = cx.spawn(async move |this, cx| {
+            let mut theme = executor
+                .spawn(async move { Theme::new(fallback_mode) })
+                .await;
+            let mut applied = fallback;
+            loop {
+                let palette = theme.palette();
+                if palette != applied {
+                    if this.update(cx, |_, cx| apply_palette(palette, cx)).is_err() {
+                        break;
+                    }
+                    applied = palette;
+                }
+                executor.timer(REFRESH_INTERVAL).await;
+                theme = executor
+                    .spawn(async move {
+                        theme.refresh();
+                        theme
+                    })
+                    .await;
+            }
+        });
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             loop {
@@ -48,6 +83,7 @@ impl Smoke {
             selected: 0,
             picking: false,
             status: "Ready".into(),
+            _theme_refresh: theme_refresh,
         }
     }
 
@@ -108,6 +144,30 @@ impl Smoke {
     }
 }
 
+fn apply_palette(palette: Palette, cx: &mut App) {
+    let theme = KitTheme::global_mut(cx);
+    let (mode, config) = match palette.mode {
+        ThemeMode::Light => (KitMode::Light, &mut theme.light_theme),
+        ThemeMode::Dark => (KitMode::Dark, &mut theme.dark_theme),
+    };
+    let colors = &mut Rc::make_mut(config).colors;
+    let hex = |color: u32| Some(format!("#{color:06x}").into());
+    colors.background = hex(palette.background);
+    colors.foreground = hex(palette.foreground);
+    colors.list = colors.background.clone();
+    colors.list_active = hex(palette.selection);
+    colors.selection = colors.list_active.clone();
+    colors.border = hex(palette.muted);
+    colors.input = colors.border.clone();
+    colors.ring = hex(palette.accent);
+    colors.button = hex(palette.surface);
+    colors.button_foreground = colors.foreground.clone();
+    colors.button_hover = colors.selection.clone();
+    colors.button_active = colors.selection.clone();
+    KitTheme::change(mode, None, cx);
+    cx.refresh_windows();
+}
+
 fn log_line(index: usize) -> String {
     // simplify: Synthetic rows are computed by index. Real log ingestion needs a bounded buffer.
     let (level, message) = [
@@ -126,6 +186,12 @@ fn log_line(index: usize) -> String {
 impl Render for Smoke {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.selected;
+        let theme = cx.theme();
+        // Kit treats list highlights as overlays, while Omarchy supplies a solid selection color.
+        let selection = Hsla {
+            a: 1.,
+            ..theme.list_active
+        };
         let rows = uniform_list("rows", self.rows, move |range, _, _| {
             range
                 .map(|index| {
@@ -134,7 +200,7 @@ impl Render for Smoke {
                         .px_2()
                         .flex()
                         .items_center()
-                        .when(index == selected, |row| row.bg(rgb(0x21496e)))
+                        .when(index == selected, |row| row.bg(selection))
                         .child(div().truncate().child(log_line(index)))
                 })
                 .collect()
@@ -151,8 +217,8 @@ impl Render for Smoke {
             .gap_2()
             .p_3()
             .overflow_hidden()
-            .bg(rgb(0x161b22))
-            .text_color(rgb(0xe6edf3))
+            .bg(theme.tokens.background)
+            .text_color(theme.foreground)
             .text_sm()
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::pick_file))
@@ -180,8 +246,9 @@ impl Render for Smoke {
                     .min_h_0()
                     .overflow_hidden()
                     .border_1()
-                    .border_color(rgb(0x414b57))
-                    .focus(|style| style.border_color(rgb(0x70b8ff)))
+                    .bg(theme.tokens.list)
+                    .border_color(theme.border)
+                    .focus(|style| style.border_color(theme.ring))
                     .track_focus(&self.focus)
                     .on_key_down(cx.listener(Self::navigate))
                     .child(rows),
