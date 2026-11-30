@@ -1,6 +1,9 @@
+use gpui_kit::component::{Theme as KitTheme, ThemeMode as KitMode};
+use gpui_kit::{App, Context, Task, Window};
 use std::{
     env, fs,
     path::{Path, PathBuf},
+    rc::Rc,
     time::Duration,
 };
 
@@ -139,6 +142,67 @@ fn read_palette(path: &Path) -> Option<Palette> {
         )?,
         muted: color("muted", "color8", Some(fallback.muted))?,
     })
+}
+
+pub(crate) fn watch<T: 'static>(window: &Window, cx: &mut Context<T>) -> Task<()> {
+    let fallback_mode = match KitMode::from(window.appearance()) {
+        KitMode::Light => ThemeMode::Light,
+        KitMode::Dark => ThemeMode::Dark,
+    };
+    let fallback = Palette::fallback(fallback_mode);
+    apply_palette(fallback, cx);
+    let executor = cx.background_executor().clone();
+    cx.spawn(async move |view, cx| {
+        let mut theme = executor
+            .spawn(async move { Theme::new(fallback_mode) })
+            .await;
+        let mut applied = fallback;
+        loop {
+            let palette = theme.palette();
+            if palette != applied {
+                if view.update(cx, |_, cx| apply_palette(palette, cx)).is_err() {
+                    break;
+                }
+                applied = palette;
+            }
+            executor.timer(REFRESH_INTERVAL).await;
+            theme = executor
+                .spawn(async move {
+                    theme.refresh();
+                    theme
+                })
+                .await;
+        }
+    })
+}
+
+fn apply_palette(palette: Palette, cx: &mut App) {
+    let theme = KitTheme::global_mut(cx);
+    let (mode, config) = match palette.mode {
+        ThemeMode::Light => (KitMode::Light, &mut theme.light_theme),
+        ThemeMode::Dark => (KitMode::Dark, &mut theme.dark_theme),
+    };
+    let colors = &mut Rc::make_mut(config).colors;
+    let hex = |color: u32| Some(format!("#{color:06x}").into());
+    colors.background = hex(palette.background);
+    colors.foreground = hex(palette.foreground);
+    colors.list = colors.background.clone();
+    colors.list_head = hex(palette.surface);
+    colors.table = colors.background.clone();
+    colors.table_head = colors.list_head.clone();
+    colors.table_head_foreground = colors.foreground.clone();
+    colors.popover = colors.list_head.clone();
+    colors.list_active = hex(palette.selection);
+    colors.selection = colors.list_active.clone();
+    colors.border = hex(palette.muted);
+    colors.input = colors.border.clone();
+    colors.ring = hex(palette.accent);
+    colors.button = hex(palette.surface);
+    colors.button_foreground = colors.foreground.clone();
+    colors.button_hover = colors.selection.clone();
+    colors.button_active = colors.selection.clone();
+    KitTheme::change(mode, None, cx);
+    cx.refresh_windows();
 }
 
 #[cfg(all(test, unix))]
