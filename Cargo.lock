@@ -3088,6 +3088,7 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]
@@ -3822,13 +3823,16 @@ dependencies = [
 name = "lente-kube"
 version = "0.1.0"
 dependencies = [
+ "http",
  "http-body-util",
  "k8s-openapi",
  "kube",
+ "serde-saphyr 2.2.0",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tower",
 ]
 
 [[package]]

@@ -14,4 +14,6 @@
 //! discard results from superseded requests.
 
 pub mod kubeconfig;
+pub mod pod_details;
+pub mod pod_logs;
 pub mod pods;

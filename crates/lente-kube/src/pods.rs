@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use http_body_util::{BodyExt, LengthLimitError, Limited};
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{Pod, PodStatus};
 use kube::{
     Client, Config,
     api::{ListParams, ObjectList, Request, Resource},
@@ -155,54 +155,56 @@ fn decode_snapshot(bytes: &[u8], namespace: &str) -> Result<Vec<PodSummary>, Pod
                 .filter(|name| !name.is_empty())
                 .ok_or(PodListError::InvalidResponse)?;
             let status = pod.status.unwrap_or_default();
-            let containers = status
+            let restarts = status
                 .init_container_statuses
                 .iter()
                 .flatten()
-                .chain(status.container_statuses.iter().flatten());
-            let reason = status
-                .reason
-                .as_deref()
-                .filter(|reason| !reason.is_empty())
-                .or_else(|| {
-                    containers
-                        .clone()
-                        .filter_map(|container| {
-                            let state = container.state.as_ref()?;
-                            state
-                                .waiting
-                                .as_ref()
-                                .and_then(|waiting| waiting.reason.as_deref())
-                                .or_else(|| {
-                                    state
-                                        .terminated
-                                        .as_ref()
-                                        .filter(|terminated| terminated.exit_code != 0)
-                                        .and_then(|terminated| terminated.reason.as_deref())
-                                })
-                        })
-                        .filter(|reason| !reason.is_empty())
-                        .min_by_key(|reason| {
-                            matches!(*reason, "ContainerCreating" | "PodInitializing")
-                        })
-                });
-            let restarts = containers
+                .chain(status.container_statuses.iter().flatten())
                 .chain(status.ephemeral_container_statuses.iter().flatten())
                 .map(|container| u32::try_from(container.restart_count).unwrap_or_default())
                 .fold(0, u32::saturating_add);
             Ok(PodSummary {
                 name,
                 namespace: namespace.into(),
-                status: reason
-                    .or(status.phase.as_deref())
-                    .unwrap_or("Unknown")
-                    .into(),
+                status: pod_status(&status).into(),
                 restarts,
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
     pods.sort_unstable_by(|left, right| left.name.cmp(&right.name));
     Ok(pods)
+}
+
+pub(crate) fn pod_status(status: &PodStatus) -> &str {
+    status
+        .reason
+        .as_deref()
+        .filter(|reason| !reason.is_empty())
+        .or_else(|| {
+            status
+                .init_container_statuses
+                .iter()
+                .flatten()
+                .chain(status.container_statuses.iter().flatten())
+                .filter_map(|container| {
+                    let state = container.state.as_ref()?;
+                    state
+                        .waiting
+                        .as_ref()
+                        .and_then(|waiting| waiting.reason.as_deref())
+                        .or_else(|| {
+                            state
+                                .terminated
+                                .as_ref()
+                                .filter(|terminated| terminated.exit_code != 0)
+                                .and_then(|terminated| terminated.reason.as_deref())
+                        })
+                })
+                .filter(|reason| !reason.is_empty())
+                .min_by_key(|reason| matches!(*reason, "ContainerCreating" | "PodInitializing"))
+        })
+        .or(status.phase.as_deref())
+        .unwrap_or("Unknown")
 }
 
 #[cfg(test)]

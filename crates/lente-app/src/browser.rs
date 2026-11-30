@@ -1,7 +1,7 @@
 use std::{future::Future, sync::Arc};
 
 use gpui_kit::component::{
-    ActiveTheme, Disableable, IndexPath, StyledExt,
+    ActiveTheme, Disableable, IndexPath, Selectable, StyledExt,
     alert::Alert,
     button::Button,
     input::{Input, InputEvent, InputState},
@@ -21,6 +21,9 @@ use tokio::{
     runtime::{Builder, Handle, Runtime},
     sync::oneshot,
 };
+
+mod pod_panel;
+use pod_panel::PodPanel;
 
 const NAMESPACE_ERROR: &str =
     "Use up to 63 lowercase letters, digits, or hyphens. Start and end with a letter or digit.";
@@ -44,6 +47,7 @@ pub(crate) struct Browser {
     effective_namespace: Option<String>,
     invalid_namespace: bool,
     view: PodView,
+    pod: Option<Entity<PodPanel>>,
     request: Option<Task<()>>,
     runtime: Runtime,
     _theme_refresh: Task<()>,
@@ -88,6 +92,7 @@ impl Browser {
             effective_namespace: None,
             invalid_namespace: false,
             view: PodView::LoadingConfig,
+            pod: None,
             request: None,
             runtime: Builder::new_multi_thread()
                 .worker_threads(1)
@@ -162,6 +167,7 @@ impl Browser {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.pod = None;
         drop(self.request.take());
         let (Some(kubeconfig), Some(context)) = (self.kubeconfig.clone(), self.context.clone())
         else {
@@ -208,6 +214,38 @@ impl Browser {
         }));
         cx.notify();
     }
+
+    fn open_pod(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(&self.view, PodView::Ready(pods) if pods.iter().any(|pod| pod.name == name)) {
+            return;
+        }
+        if self
+            .pod
+            .as_ref()
+            .is_some_and(|pod| pod.read(cx).name == name)
+        {
+            return;
+        }
+        let (Some(kubeconfig), Some(context), Some(namespace)) = (
+            self.kubeconfig.clone(),
+            self.context.clone(),
+            self.effective_namespace.clone(),
+        ) else {
+            return;
+        };
+        self.pod = Some(cx.new(|cx| {
+            PodPanel::new(
+                name.into(),
+                kubeconfig,
+                context,
+                namespace,
+                self.runtime.handle().clone(),
+                window,
+                cx,
+            )
+        }));
+        cx.notify();
+    }
 }
 
 impl Render for Browser {
@@ -232,7 +270,10 @@ impl Render for Browser {
             PodView::Ready(pods) if pods.is_empty() => {
                 Alert::info("no-pods", "No pods in this namespace.").into_any_element()
             }
-            PodView::Ready(pods) => pod_table(pods).into_any_element(),
+            PodView::Ready(pods) => {
+                let selected = self.pod.as_ref().map(|pod| pod.read(cx).name.as_str());
+                pod_table(pods, selected, cx).into_any_element()
+            }
             PodView::ListError(PodListError::Forbidden) => Alert::error(
                 "browser-error",
                 "The selected credentials need permission to list pods in this namespace.",
@@ -333,11 +374,47 @@ impl Render for Browser {
             .child(
                 div()
                     .id("pods")
-                    .flex_1()
+                    .when(self.pod.is_none(), |list| list.flex_1())
+                    .when(self.pod.is_some(), |list| list.h(relative(0.27)))
                     .min_h_0()
                     .overflow_y_scrollbar()
                     .child(content),
             )
+            .when_some(self.pod.as_ref(), |view, pod| {
+                view.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .pt_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_semibold()
+                                        .child(pod.read(cx).name.clone()),
+                                )
+                                .child(
+                                    Button::new("close-pod")
+                                        .label("Close pod details")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pod = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(pod.clone()),
+                )
+            })
     }
 }
 
@@ -397,7 +474,7 @@ fn loading(label: &'static str) -> AnyElement {
         .into_any_element()
 }
 
-fn pod_table(pods: &[PodSummary]) -> Table {
+fn pod_table(pods: &[PodSummary], selected: Option<&str>, cx: &Context<Browser>) -> Table {
     let status_width = px(160.);
     let restarts_width = px(90.);
     Table::new()
@@ -418,10 +495,22 @@ fn pod_table(pods: &[PodSummary]) -> Table {
         .child(TableBody::new().children(pods.iter().map(|pod| {
             TableRow::new()
                 .child(
-                    TableCell::new()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().truncate().child(pod.name.clone())),
+                    TableCell::new().flex_1().min_w_0().child(
+                        Button::new(SharedString::from(format!("pod-{}", pod.name)))
+                            .label(pod.name.clone())
+                            .accessibility_label(format!(
+                                "Open pod {}, {}, {} restarts",
+                                pod.name, pod.status, pod.restarts
+                            ))
+                            .w_full()
+                            .min_w_0()
+                            .justify_start()
+                            .selected(selected == Some(pod.name.as_str()))
+                            .on_click(cx.listener({
+                                let name = pod.name.clone();
+                                move |this, _, window, cx| this.open_pod(&name, window, cx)
+                            })),
+                    ),
                 )
                 .child(
                     TableCell::new()
