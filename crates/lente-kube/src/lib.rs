@@ -12,3 +12,5 @@
 //! selection changes. Drop pending work where cancellation by drop is safe,
 //! and signal spawned workers to exit. Treat cancellation as normal and
 //! discard results from superseded requests.
+
+pub mod kubeconfig;

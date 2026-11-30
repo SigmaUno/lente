@@ -1,7 +1,9 @@
 use std::{
+    borrow::Cow,
     collections::HashSet,
     env,
     ffi::OsStr,
+    fs,
     io::ErrorKind,
     path::{self, Path, PathBuf},
 };
@@ -16,6 +18,8 @@ use thiserror::Error;
 pub enum KubeconfigInputError {
     #[error(transparent)]
     Config(#[from] KubeconfigError),
+    #[error("invalid kubeconfig text encoding in {0:?}")]
+    InvalidEncoding(PathBuf),
     #[error("invalid kubeconfig YAML in {0:?}")]
     InvalidYaml(PathBuf),
     #[error("cannot resolve relative file references in kubeconfig {0:?}")]
@@ -115,35 +119,82 @@ impl TrustedKubeconfig {
 
 fn read_file(path: &Path) -> Result<Kubeconfig, KubeconfigInputError> {
     let path = path::absolute(path).map_err(|err| KubeconfigError::ReadConfig(err, path.into()))?;
-    let mut config = match Kubeconfig::read_from(&path) {
+    let bytes = fs::read(&path).map_err(|err| KubeconfigError::ReadConfig(err, path.clone()))?;
+    let yaml =
+        decode_config(&bytes).ok_or_else(|| KubeconfigInputError::InvalidEncoding(path.clone()))?;
+    let mut config = match Kubeconfig::from_yaml(&yaml) {
         Err(KubeconfigError::Parse(_)) => return Err(KubeconfigInputError::InvalidYaml(path)),
         result => result?,
     };
     let certificate_paths = config
         .clusters
-        .iter()
-        .filter_map(|entry| entry.cluster.as_ref())
-        .map(|cluster| &cluster.certificate_authority);
-    let credential_paths = config
+        .iter_mut()
+        .filter_map(|entry| entry.cluster.as_mut())
+        .filter_map(|cluster| cluster.certificate_authority.as_mut());
+    for reference in certificate_paths {
+        resolve_relative(&path, reference)?;
+    }
+    for auth in config
         .auth_infos
-        .iter()
-        .filter_map(|entry| entry.auth_info.as_ref())
-        .flat_map(|auth| [&auth.client_certificate, &auth.client_key, &auth.token_file]);
-    if certificate_paths
-        .chain(credential_paths)
-        .filter_map(Option::as_deref)
-        .any(|reference| Path::new(reference).is_relative())
+        .iter_mut()
+        .filter_map(|entry| entry.auth_info.as_mut())
     {
-        return Err(KubeconfigInputError::RelativeFileReference(path));
+        for reference in [
+            &mut auth.client_certificate,
+            &mut auth.client_key,
+            &mut auth.token_file,
+        ]
+        .into_iter()
+        .filter_map(Option::as_mut)
+        {
+            resolve_relative(&path, reference)?;
+        }
+        if let Some(command) = auth.exec.as_mut().and_then(|exec| exec.command.as_mut())
+            && command.contains(path::is_separator)
+        {
+            resolve_relative(&path, command)?;
+        }
     }
     config.current_context = config.current_context.filter(|name| !name.is_empty());
     Ok(config)
 }
 
+fn decode_config(bytes: &[u8]) -> Option<Cow<'_, str>> {
+    let (data, read_unit) = match bytes {
+        [0xff, 0xfe, data @ ..] => (data, u16::from_le_bytes as fn([u8; 2]) -> u16),
+        [0xfe, 0xff, data @ ..] => (data, u16::from_be_bytes as fn([u8; 2]) -> u16),
+        _ => {
+            return str::from_utf8(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+                .ok()
+                .map(Cow::Borrowed);
+        }
+    };
+    let (units, []) = data.as_chunks::<2>() else {
+        return None;
+    };
+    char::decode_utf16(units.iter().copied().map(read_unit))
+        .collect::<Result<String, _>>()
+        .ok()
+        .map(Cow::Owned)
+}
+
+fn resolve_relative(
+    config_path: &Path,
+    reference: &mut String,
+) -> Result<(), KubeconfigInputError> {
+    if Path::new(reference).is_relative() {
+        let absolute = config_path.parent().unwrap_or(config_path).join(&reference);
+        *reference = absolute
+            .into_os_string()
+            .into_string()
+            .map_err(|_| KubeconfigInputError::RelativeFileReference(config_path.into()))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
     const FIRST: &str = r#"
 apiVersion: v1
@@ -190,6 +241,50 @@ users:
         )
         .unwrap();
         path
+    }
+
+    #[test]
+    fn rejects_malformed_utf16_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("truncated.yaml");
+        for bytes in [
+            &[0xff, 0xfe, b'k', 0, b'i'][..],
+            &[0xfe, 0xff, 0, b'k', 0],
+            &[0xff, 0xfe, 0, 0xd8],
+        ] {
+            fs::write(&path, bytes).unwrap();
+            assert!(matches!(
+                TrustedKubeconfig::load(Some(&path)),
+                Err(KubeconfigInputError::InvalidEncoding(file)) if file == path
+            ));
+        }
+    }
+
+    #[test]
+    fn reads_utf16_configs_with_relative_ca_and_token_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(dir.path(), FIRST, "AQID");
+        let yaml = FIRST.replace("token: fixture-token", "tokenFile: token");
+        for (bom, write_unit) in [
+            ([0xff, 0xfe], u16::to_le_bytes as fn(u16) -> [u8; 2]),
+            ([0xfe, 0xff], u16::to_be_bytes),
+        ] {
+            let bytes: Vec<_> = bom
+                .into_iter()
+                .chain(yaml.encode_utf16().flat_map(write_unit))
+                .collect();
+            fs::write(&path, &bytes).unwrap();
+            let config = TrustedKubeconfig::load(Some(&path))
+                .unwrap()
+                .select(None, None)
+                .unwrap();
+            assert_eq!(config.root_cert, Some(vec![vec![1, 2, 3]]));
+            assert_eq!(
+                config.auth_info.token_file.as_deref().map(Path::new),
+                Some(dir.path().join("token").as_path())
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
     }
 
     #[test]

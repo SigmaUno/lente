@@ -44,6 +44,8 @@ jobs:
           pkg-config --print-errors --exists fontconfig freetype2 xcb xkbcommon xkbcommon-x11
       - name: Lint workspace with Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Test lente
+        run: cargo test --locked -p lente
       - name: Build locked desktop release
         run: cargo build --locked --release -p lente --bin lente
 
