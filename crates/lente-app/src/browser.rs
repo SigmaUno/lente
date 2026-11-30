@@ -1,21 +1,22 @@
 use std::{future::Future, sync::Arc};
 
 use gpui_kit::component::{
-    ActiveTheme, Disableable, IndexPath, Selectable, StyledExt,
+    ActiveTheme, Disableable, IndexPath, StyledExt,
     alert::Alert,
     button::Button,
     input::{Input, InputEvent, InputState},
-    scroll::ScrollableElement,
+    scroll::Scrollbar,
     searchable_list::SearchableVec,
     select::{Select, SelectEvent, SelectState},
     spinner::Spinner,
-    table::{Table, TableBody, TableCell, TableHead, TableHeader, TableRow},
+    tab::{Tab, TabBar},
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use lente_kube::{
     kubeconfig::{KubeconfigInputError, TrustedKubeconfig},
-    pods::{PodListError, PodSummary, list_pods},
+    pods::{PodListError, list_pods},
+    resources::{ResourceListError, list_deployments, list_events, list_namespaces, list_services},
 };
 use tokio::{
     runtime::{Builder, Handle, Runtime},
@@ -23,35 +24,42 @@ use tokio::{
 };
 
 mod pod_panel;
+mod resources;
 use pod_panel::PodPanel;
+use resources::{ResourceKind, Resources, search_query};
 
 const NAMESPACE_ERROR: &str =
     "Use up to 63 lowercase letters, digits, or hyphens. Start and end with a letter or digit.";
 
-enum PodView {
+enum BrowserView {
     LoadingConfig,
     NoContexts,
     ChooseContext,
-    LoadingPods,
-    Ready(Vec<PodSummary>),
-    ListError(PodListError),
+    LoadingResources,
+    Ready(Resources),
+    PodsError(PodListError),
+    ResourceError(ResourceListError),
     Problem(&'static str, &'static str),
 }
 
 pub(crate) struct Browser {
     contexts: Entity<SelectState<SearchableVec<String>>>,
     namespace_input: Entity<InputState>,
+    search_input: Entity<InputState>,
     kubeconfig: Option<Arc<TrustedKubeconfig>>,
     context: Option<String>,
     namespace_override: Option<String>,
     effective_namespace: Option<String>,
     invalid_namespace: bool,
-    view: PodView,
+    kind: ResourceKind,
+    view: BrowserView,
+    list_scroll: ScrollHandle,
+    list_focus: FocusHandle,
     pod: Option<Entity<PodPanel>>,
     request: Option<Task<()>>,
     runtime: Runtime,
     _theme_refresh: Task<()>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl Browser {
@@ -61,6 +69,7 @@ impl Browser {
         });
         let namespace_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Use context default"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search by name"));
         let subscriptions = [
             cx.subscribe_in(
                 &contexts,
@@ -82,16 +91,26 @@ impl Browser {
                     this.apply_namespace(window, cx);
                 }
             }),
+            cx.subscribe(&search_input, |this, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.list_scroll.set_offset(point(px(0.), px(0.)));
+                    cx.notify();
+                }
+            }),
         ];
         let mut this = Self {
             contexts,
             namespace_input,
+            search_input,
             kubeconfig: None,
             context: None,
             namespace_override: None,
             effective_namespace: None,
             invalid_namespace: false,
-            view: PodView::LoadingConfig,
+            kind: ResourceKind::Pods,
+            view: BrowserView::LoadingConfig,
+            list_scroll: ScrollHandle::default(),
+            list_focus: cx.focus_handle().tab_stop(true),
             pod: None,
             request: None,
             runtime: Builder::new_multi_thread()
@@ -107,7 +126,7 @@ impl Browser {
     }
 
     fn load_config(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.view = PodView::LoadingConfig;
+        self.view = BrowserView::LoadingConfig;
         let load = cx.background_spawn(async { TrustedKubeconfig::load(None) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = load.await;
@@ -121,7 +140,7 @@ impl Browser {
                             .and_then(|current| names.iter().position(|name| name == current));
                         this.context = current.map(|index| names[index].clone());
                         if names.is_empty() {
-                            this.view = PodView::NoContexts;
+                            this.view = BrowserView::NoContexts;
                         } else {
                             this.contexts.update(cx, |state, cx| {
                                 state.set_items(SearchableVec::from(names), window, cx);
@@ -131,7 +150,7 @@ impl Browser {
                         }
                     }
                     Err(_) => {
-                        this.view = PodView::Problem(
+                        this.view = BrowserView::Problem(
                             "Could not load kubeconfig",
                             "Check KUBECONFIG or ~/.kube/config, then reload.",
                         );
@@ -156,6 +175,15 @@ impl Browser {
             cx.notify();
             return;
         };
+        self.set_namespace(namespace, window, cx);
+    }
+
+    fn set_namespace(
+        &mut self,
+        namespace: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.invalid_namespace = false;
         self.namespace_input.update(cx, |input, cx| {
             input.set_value(namespace.unwrap_or_default(), window, cx)
@@ -166,16 +194,37 @@ impl Browser {
         self.refresh(cx);
     }
 
+    fn set_kind(&mut self, kind: ResourceKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.kind = kind;
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    fn use_namespace(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if namespace_override(name) != Ok(Some(name))
+            || !matches!(&self.view, BrowserView::Ready(Resources::Namespaces(items))
+                if items.iter().any(|item| item.name == name))
+        {
+            return;
+        }
+        self.set_kind(ResourceKind::Pods, window, cx);
+        self.set_namespace(Some(name), window, cx);
+        self.search_input
+            .update(cx, |input, cx| input.focus(window, cx));
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.pod = None;
+        self.list_scroll = ScrollHandle::default();
         drop(self.request.take());
         let (Some(kubeconfig), Some(context)) = (self.kubeconfig.clone(), self.context.clone())
         else {
-            self.view = PodView::ChooseContext;
+            self.view = BrowserView::ChooseContext;
             cx.notify();
             return;
         };
-        self.view = PodView::LoadingPods;
+        self.view = BrowserView::LoadingResources;
+        let kind = self.kind;
         let namespace = self.namespace_override.clone();
         let select =
             cx.background_spawn(
@@ -202,21 +251,75 @@ impl Browser {
             {
                 return;
             }
-            let result = run_on_tokio(&runtime, list_pods(config)).await;
+            let result = run_on_tokio(&runtime, async move {
+                match kind {
+                    ResourceKind::Pods => list_pods(config)
+                        .await
+                        .map(Resources::Pods)
+                        .map_err(BrowserView::PodsError),
+                    ResourceKind::Deployments => list_deployments(config)
+                        .await
+                        .map(Resources::Deployments)
+                        .map_err(BrowserView::ResourceError),
+                    ResourceKind::Services => list_services(config)
+                        .await
+                        .map(Resources::Services)
+                        .map_err(BrowserView::ResourceError),
+                    ResourceKind::Namespaces => list_namespaces(config)
+                        .await
+                        .map(Resources::Namespaces)
+                        .map_err(BrowserView::ResourceError),
+                    ResourceKind::Events => list_events(config)
+                        .await
+                        .map(Resources::Events)
+                        .map_err(BrowserView::ResourceError),
+                }
+                .map(BrowserView::Ready)
+                .unwrap_or_else(|error| error)
+            })
+            .await;
             let _ = this.update(cx, |this, cx| {
-                this.view = match result {
-                    Ok(Ok(pods)) => PodView::Ready(pods),
-                    Ok(Err(error)) => PodView::ListError(error),
-                    Err(_) => PodView::Problem("Could not load pods", "Refresh to try again."),
-                };
+                this.view = result.unwrap_or(BrowserView::Problem(
+                    "Could not load resources",
+                    "Refresh to try again.",
+                ));
                 cx.notify();
             });
         }));
         cx.notify();
     }
 
+    fn scroll_list(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.list_focus.is_focused(window) || event.keystroke.modifiers != Modifiers::default()
+        {
+            return;
+        }
+        let max = self.list_scroll.max_offset();
+        let page = self.list_scroll.bounds().size.height;
+        let mut offset = self.list_scroll.offset();
+        match event.keystroke.key.as_str() {
+            "up" => offset.y += px(32.),
+            "down" => offset.y -= px(32.),
+            "left" => offset.x += px(32.),
+            "right" => offset.x -= px(32.),
+            "pageup" => offset.y += page,
+            "pagedown" => offset.y -= page,
+            "home" => offset.y = px(0.),
+            "end" => offset.y = -max.y,
+            _ => return,
+        }
+        self.list_scroll.set_offset(point(
+            offset.x.clamp(-max.x, px(0.)),
+            offset.y.clamp(-max.y, px(0.)),
+        ));
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     fn open_pod(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(&self.view, PodView::Ready(pods) if pods.iter().any(|pod| pod.name == name)) {
+        if !matches!(&self.view, BrowserView::Ready(Resources::Pods(pods))
+            if pods.iter().any(|pod| pod.name == name))
+        {
             return;
         }
         if self
@@ -252,41 +355,59 @@ impl Render for Browser {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let no_context = self.context.is_none();
-        let can_reload = self.kubeconfig.is_none() && !matches!(self.view, PodView::LoadingConfig);
+        let can_reload =
+            self.kubeconfig.is_none() && !matches!(self.view, BrowserView::LoadingConfig);
         let namespace = self.effective_namespace.as_deref().unwrap_or("—");
+        let load_error = self.kind.error_title();
         let content = match &self.view {
-            PodView::LoadingConfig => loading("Loading kubeconfig…"),
-            PodView::NoContexts => Alert::info(
+            BrowserView::LoadingConfig => loading("Loading kubeconfig…"),
+            BrowserView::NoContexts => Alert::info(
                 "no-contexts",
                 "Add a context to your kubeconfig, then reload.",
             )
             .title("No contexts found")
             .into_any_element(),
-            PodView::ChooseContext => {
-                Alert::info("choose-context", "Choose a context to list its pods.")
-                    .into_any_element()
-            }
-            PodView::LoadingPods => loading("Loading pods…"),
-            PodView::Ready(pods) if pods.is_empty() => {
-                Alert::info("no-pods", "No pods in this namespace.").into_any_element()
-            }
-            PodView::Ready(pods) => {
-                let selected = self.pod.as_ref().map(|pod| pod.read(cx).name.as_str());
-                pod_table(pods, selected, cx).into_any_element()
-            }
-            PodView::ListError(PodListError::Forbidden) => Alert::error(
-                "browser-error",
-                "The selected credentials need permission to list pods in this namespace.",
+            BrowserView::ChooseContext => Alert::info(
+                "choose-context",
+                "Choose a context to browse its resources.",
             )
-            .title("Permission denied")
             .into_any_element(),
-            PodView::ListError(error) => Alert::error("browser-error", error.to_string())
+            BrowserView::LoadingResources => loading(self.kind.loading_label()),
+            BrowserView::Ready(resources) => {
+                let query = search_query(&self.search_input.read(cx).value());
+                resources.render(&query, namespace, self.pod.as_ref(), cx)
+            }
+            BrowserView::PodsError(error) => Alert::error("browser-error", error.to_string())
                 .title(match error {
                     PodListError::Unauthorized => "Authentication failed",
-                    _ => "Could not load pods",
+                    PodListError::Forbidden => "Permission denied",
+                    PodListError::NotFound => "Resource unavailable",
+                    PodListError::Connection | PodListError::Timeout => "Connection failed",
+                    _ => load_error,
                 })
                 .into_any_element(),
-            PodView::Problem(title, detail) => Alert::error("browser-error", *detail)
+            BrowserView::ResourceError(error) => {
+                let mut detail = error.to_string();
+                if self.kind == ResourceKind::Namespaces
+                    && matches!(error, ResourceListError::Forbidden { .. })
+                {
+                    detail.push_str(
+                        " Enter a namespace above to browse its pods, deployments, services, or events.",
+                    );
+                }
+                Alert::error("browser-error", detail)
+                    .title(match error {
+                        ResourceListError::Unauthorized => "Authentication failed",
+                        ResourceListError::Forbidden { .. } => "Permission denied",
+                        ResourceListError::NotFound { .. } => "Resource unavailable",
+                        ResourceListError::Connection | ResourceListError::Timeout(_) => {
+                            "Connection failed"
+                        }
+                        _ => load_error,
+                    })
+                    .into_any_element()
+            }
+            BrowserView::Problem(title, detail) => Alert::error("browser-error", *detail)
                 .title(*title)
                 .into_any_element(),
         };
@@ -295,7 +416,7 @@ impl Render for Browser {
             .size_full()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_3()
             .p_4()
             .bg(theme.tokens.background)
             .text_color(theme.foreground)
@@ -344,6 +465,21 @@ impl Render for Browser {
                 )
             })
             .child(
+                TabBar::new("resource-tabs")
+                    .children(
+                        ResourceKind::ALL
+                            .map(|kind| Tab::new().label(kind.label()).disabled(no_context)),
+                    )
+                    .selected_index(self.kind as usize)
+                    .on_click(cx.listener(|this, index, window, cx| {
+                        let kind = ResourceKind::ALL[*index];
+                        if this.context.is_some() && this.kind != kind {
+                            this.set_kind(kind, window, cx);
+                            this.refresh(cx);
+                        }
+                    })),
+            )
+            .child(
                 div()
                     .flex()
                     .items_center()
@@ -352,11 +488,16 @@ impl Render for Browser {
                     .child(
                         div()
                             .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(div().text_lg().font_semibold().child("Pods"))
-                            .child(div().truncate().child(format!("Namespace · {namespace}"))),
+                            .flex_1()
+                            .truncate()
+                            .child(format!("Namespace · {namespace}")),
+                    )
+                    .child(
+                        div().min_w_0().flex_1().child(
+                            Input::new(&self.search_input)
+                                .aria_label(format!("Search {} by name", self.kind.label()))
+                                .disabled(no_context),
+                        ),
                     )
                     .child(if can_reload {
                         Button::new("reload-config")
@@ -365,7 +506,7 @@ impl Render for Browser {
                                 cx.listener(|this, _, window, cx| this.load_config(window, cx)),
                             )
                     } else {
-                        Button::new("refresh-pods")
+                        Button::new("refresh-resources")
                             .label("Refresh")
                             .disabled(no_context)
                             .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
@@ -373,12 +514,29 @@ impl Render for Browser {
             )
             .child(
                 div()
-                    .id("pods")
                     .when(self.pod.is_none(), |list| list.flex_1())
-                    .when(self.pod.is_some(), |list| list.h(relative(0.27)))
+                    .when(self.pod.is_some(), |list| list.h(relative(0.22)))
                     .min_h_0()
-                    .overflow_y_scrollbar()
-                    .child(content),
+                    .relative()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id(("resources", self.kind as usize))
+                            .size_full()
+                            .overflow_scroll()
+                            .track_scroll(&self.list_scroll)
+                            .when(matches!(self.view, BrowserView::Ready(_)), |list| {
+                                list.role(Role::Region)
+                                    .aria_label(format!("{} results", self.kind.label()))
+                                    .track_focus(&self.list_focus)
+                                    .border_1()
+                                    .border_color(transparent_black())
+                                    .focus(|style| style.border_color(theme.ring))
+                                    .on_key_down(cx.listener(Self::scroll_list))
+                            })
+                            .child(content),
+                    )
+                    .child(Scrollbar::new(&self.list_scroll)),
             )
             .when_some(self.pod.as_ref(), |view, pod| {
                 view.child(
@@ -450,13 +608,13 @@ fn run_on_tokio<T: Send + 'static>(
     response
 }
 
-fn config_problem(error: KubeconfigInputError) -> PodView {
+fn config_problem(error: KubeconfigInputError) -> BrowserView {
     match error {
-        KubeconfigInputError::CredentialCommandRequiresApproval { .. } => PodView::Problem(
+        KubeconfigInputError::CredentialCommandRequiresApproval { .. } => BrowserView::Problem(
             "Credential command requires approval",
             "Choose a context that can authenticate without a credential command.",
         ),
-        _ => PodView::Problem(
+        _ => BrowserView::Problem(
             "Could not use this context",
             "Check the cluster and credentials in your kubeconfig, or choose another context.",
         ),
@@ -472,58 +630,6 @@ fn loading(label: &'static str) -> AnyElement {
         .child(Spinner::new())
         .child(label)
         .into_any_element()
-}
-
-fn pod_table(pods: &[PodSummary], selected: Option<&str>, cx: &Context<Browser>) -> Table {
-    let status_width = px(160.);
-    let restarts_width = px(90.);
-    Table::new()
-        .accessibility_label("Pods in the selected namespace")
-        .child(
-            TableHeader::new().child(
-                TableRow::new()
-                    .child(TableHead::new().flex_1().min_w_0().child("Name"))
-                    .child(TableHead::new().w(status_width).child("Status"))
-                    .child(
-                        TableHead::new()
-                            .w(restarts_width)
-                            .text_right()
-                            .child("Restarts"),
-                    ),
-            ),
-        )
-        .child(TableBody::new().children(pods.iter().map(|pod| {
-            TableRow::new()
-                .child(
-                    TableCell::new().flex_1().min_w_0().child(
-                        Button::new(SharedString::from(format!("pod-{}", pod.name)))
-                            .label(pod.name.clone())
-                            .accessibility_label(format!(
-                                "Open pod {}, {}, {} restarts",
-                                pod.name, pod.status, pod.restarts
-                            ))
-                            .w_full()
-                            .min_w_0()
-                            .justify_start()
-                            .selected(selected == Some(pod.name.as_str()))
-                            .on_click(cx.listener({
-                                let name = pod.name.clone();
-                                move |this, _, window, cx| this.open_pod(&name, window, cx)
-                            })),
-                    ),
-                )
-                .child(
-                    TableCell::new()
-                        .w(status_width)
-                        .child(div().truncate().child(pod.status.clone())),
-                )
-                .child(
-                    TableCell::new()
-                        .w(restarts_width)
-                        .text_right()
-                        .child(pod.restarts.to_string()),
-                )
-        })))
 }
 
 #[cfg(test)]

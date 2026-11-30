@@ -17,3 +17,4 @@ pub mod kubeconfig;
 pub mod pod_details;
 pub mod pod_logs;
 pub mod pods;
+pub mod resources;

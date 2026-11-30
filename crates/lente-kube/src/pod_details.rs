@@ -13,7 +13,7 @@ use kube::{
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::{kubeconfig::has_credential_command, pods::pod_status};
+use crate::{kubeconfig::has_credential_command, pods::pod_status, resources::event_time};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
@@ -234,13 +234,7 @@ async fn related_events(
                     .is_none_or(|namespace| namespace == pod.namespace)
         })
         .map(|event| {
-            let time = event
-                .series
-                .and_then(|series| series.last_observed_time.map(|time| time.0))
-                .or(event.last_timestamp.map(|time| time.0))
-                .or(event.event_time.map(|time| time.0))
-                .or(event.first_timestamp.map(|time| time.0))
-                .or(event.metadata.creation_timestamp.map(|time| time.0));
+            let time = event_time(&event);
             (
                 time,
                 PodEvent {
