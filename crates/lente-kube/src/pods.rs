@@ -137,24 +137,62 @@ pub async fn list_pods(mut config: Config) -> Result<Vec<PodSummary>, PodListErr
         .items
         .into_iter()
         .map(|pod| {
+            if pod
+                .metadata
+                .namespace
+                .as_deref()
+                .is_some_and(|declared| declared != namespace)
+            {
+                return Err(PodListError::InvalidResponse);
+            }
             let name = pod
                 .metadata
                 .name
                 .filter(|name| !name.is_empty())
                 .ok_or(PodListError::InvalidResponse)?;
             let status = pod.status.unwrap_or_default();
-            let restarts = status
-                .container_statuses
-                .into_iter()
+            let containers = status
+                .init_container_statuses
+                .iter()
                 .flatten()
-                .chain(status.init_container_statuses.into_iter().flatten())
-                .chain(status.ephemeral_container_statuses.into_iter().flatten())
+                .chain(status.container_statuses.iter().flatten());
+            let reason = status
+                .reason
+                .as_deref()
+                .filter(|reason| !reason.is_empty())
+                .or_else(|| {
+                    containers
+                        .clone()
+                        .filter_map(|container| {
+                            let state = container.state.as_ref()?;
+                            state
+                                .waiting
+                                .as_ref()
+                                .and_then(|waiting| waiting.reason.as_deref())
+                                .or_else(|| {
+                                    state
+                                        .terminated
+                                        .as_ref()
+                                        .filter(|terminated| terminated.exit_code != 0)
+                                        .and_then(|terminated| terminated.reason.as_deref())
+                                })
+                        })
+                        .filter(|reason| !reason.is_empty())
+                        .min_by_key(|reason| {
+                            matches!(*reason, "ContainerCreating" | "PodInitializing")
+                        })
+                });
+            let restarts = containers
+                .chain(status.ephemeral_container_statuses.iter().flatten())
                 .map(|container| u32::try_from(container.restart_count).unwrap_or_default())
                 .fold(0, u32::saturating_add);
             Ok(PodSummary {
                 name,
                 namespace: namespace.clone(),
-                status: status.phase.unwrap_or_else(|| "Unknown".into()),
+                status: reason
+                    .or(status.phase.as_deref())
+                    .unwrap_or("Unknown")
+                    .into(),
                 restarts,
             })
         })

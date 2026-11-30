@@ -80,7 +80,8 @@ async fn lists_pods_in_the_selected_namespace_and_reports_safe_errors() {
             {"metadata":{"name":"zeta","namespace":"test-namespace"},"status":{
                 "phase":"Running",
                 "containerStatuses":[{"name":"app","image":"app","imageID":"","ready":true,"restartCount":2}],
-                "initContainerStatuses":[{"name":"init","image":"init","imageID":"","ready":true,"restartCount":3}]
+                "initContainerStatuses":[{"name":"init","image":"init","imageID":"","ready":true,"restartCount":3,
+                    "state":{"terminated":{"exitCode":0,"reason":"Completed"}}}]
             }},
             {"metadata":{"name":"alpha","namespace":"test-namespace"}}
         ]}"#,
@@ -125,5 +126,54 @@ async fn lists_pods_in_the_selected_namespace_and_reports_safe_errors() {
         )
         .await,
         Err(PodListError::SnapshotTooLarge)
+    ));
+}
+
+#[tokio::test]
+async fn reports_pod_and_container_reasons_before_phase() {
+    let result = snapshot(
+        200,
+        r#"{"items":[
+            {"metadata":{"name":"crashing"},"status":{"phase":"Running","containerStatuses":[
+                {"name":"starting","image":"app","imageID":"","ready":false,"restartCount":0,
+                    "state":{"waiting":{"reason":"ContainerCreating"}}},
+                {"name":"app","image":"app","imageID":"","ready":false,"restartCount":3,
+                    "state":{"waiting":{"reason":"CrashLoopBackOff"}}}
+            ]}},
+            {"metadata":{"name":"pulling"},"status":{"phase":"Running","containerStatuses":[
+                {"name":"app","image":"app","imageID":"","ready":false,"restartCount":0,
+                    "state":{"waiting":{"reason":"ImagePullBackOff"}}}
+            ]}},
+            {"metadata":{"name":"evicted"},"status":{"phase":"Failed","reason":"Evicted"}}
+        ]}"#,
+    )
+    .await
+    .unwrap();
+    let summaries: Vec<_> = result
+        .iter()
+        .map(|pod| (pod.name.as_str(), pod.status.as_str(), pod.restarts))
+        .collect();
+    assert_eq!(
+        summaries,
+        [
+            ("crashing", "CrashLoopBackOff", 3),
+            ("evicted", "Evicted", 0),
+            ("pulling", "ImagePullBackOff", 0),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn rejects_pods_outside_the_requested_namespace() {
+    assert!(matches!(
+        snapshot(
+            200,
+            r#"{"items":[
+                {"metadata":{"name":"in-scope","namespace":"test-namespace"}},
+                {"metadata":{"name":"out-of-scope","namespace":"other"}}
+            ]}"#
+        )
+        .await,
+        Err(PodListError::InvalidResponse)
     ));
 }
