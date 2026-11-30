@@ -10,7 +10,7 @@ use std::{
 
 use kube::{
     Config,
-    config::{Kubeconfig, KubeconfigError},
+    config::{AuthInfo, Kubeconfig, KubeconfigError},
 };
 use thiserror::Error;
 
@@ -69,6 +69,18 @@ impl TrustedKubeconfig {
         Ok(Self(merged))
     }
 
+    pub fn contexts(&self) -> Vec<String> {
+        self.0
+            .contexts
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect()
+    }
+
+    pub fn current_context(&self) -> Option<&str> {
+        self.0.current_context.as_deref()
+    }
+
     pub fn select(
         &self,
         context: Option<&str>,
@@ -76,7 +88,7 @@ impl TrustedKubeconfig {
     ) -> Result<Config, KubeconfigInputError> {
         let context_name = context
             .filter(|name| !name.is_empty())
-            .or(self.0.current_context.as_deref())
+            .or(self.current_context())
             .ok_or(KubeconfigError::CurrentContextNotSet)?;
         let selected = self
             .0
@@ -87,17 +99,13 @@ impl TrustedKubeconfig {
             .ok_or_else(|| KubeconfigError::LoadContext(context_name.into()))?;
 
         if let Some(user) = &selected.user
-            && let Some(auth) = self
+            && self
                 .0
                 .auth_infos
                 .iter()
                 .find(|entry| &entry.name == user)
                 .and_then(|entry| entry.auth_info.as_ref())
-            && (auth.exec.is_some()
-                || auth
-                    .auth_provider
-                    .as_ref()
-                    .is_some_and(|provider| provider.config.contains_key("cmd-path")))
+                .is_some_and(has_credential_command)
         {
             return Err(KubeconfigInputError::CredentialCommandRequiresApproval {
                 context: context_name.into(),
@@ -115,6 +123,14 @@ impl TrustedKubeconfig {
         }
         Ok(config)
     }
+}
+
+pub(crate) fn has_credential_command(auth: &AuthInfo) -> bool {
+    auth.exec.is_some()
+        || auth
+            .auth_provider
+            .as_ref()
+            .is_some_and(|provider| provider.config.contains_key("cmd-path"))
 }
 
 fn read_file(path: &Path) -> Result<Kubeconfig, KubeconfigInputError> {
@@ -301,6 +317,8 @@ users:
         ])
         .unwrap();
         let loaded = TrustedKubeconfig::load_from(None, Some(&paths), None).unwrap();
+        assert_eq!(loaded.contexts(), ["shared", "second"]);
+        assert_eq!(loaded.current_context(), Some("shared"));
 
         let selected = loaded.select(None, None).unwrap();
         assert_eq!(selected.cluster_url.host(), Some("first.test"));
@@ -398,6 +416,7 @@ users:
             let yaml = FIRST.replace("token: fixture-token", auth);
             fs::write(&path, yaml).unwrap();
             let loaded = TrustedKubeconfig::load(Some(&path)).unwrap();
+            assert_eq!(loaded.contexts(), ["shared"]);
             assert!(matches!(
                 loaded.select(None, None),
                 Err(KubeconfigInputError::CredentialCommandRequiresApproval { context, user })

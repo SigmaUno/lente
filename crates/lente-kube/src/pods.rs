@@ -1,0 +1,164 @@
+use std::time::Duration;
+
+use http_body_util::{BodyExt, LengthLimitError, Limited};
+use k8s_openapi::api::core::v1::Pod;
+use kube::{
+    Client, Config,
+    api::{ListParams, ObjectList, Request, Resource},
+};
+use thiserror::Error;
+
+use crate::kubeconfig::has_credential_command;
+
+const MAX_PODS: u32 = 500;
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PodSummary {
+    pub name: String,
+    pub namespace: String,
+    pub status: String,
+    pub restarts: u32,
+}
+
+#[derive(Debug, Error)]
+pub enum PodListError {
+    #[error("Enter a valid Kubernetes namespace name.")]
+    InvalidNamespace,
+    #[error(
+        "This context requires a credential command. Select a context with static credentials."
+    )]
+    CredentialCommandRequiresApproval,
+    #[error("The configured proxy is unsupported. Check the proxy settings for this context.")]
+    UnsupportedProxy,
+    #[error("Could not configure the Kubernetes client. Check the server URL and TLS settings.")]
+    ClientSetup,
+    #[error("Could not load the configured Kubernetes credentials. Check the selected context.")]
+    Credentials,
+    #[error("The pod list request timed out. Check cluster connectivity and retry.")]
+    Timeout,
+    #[error("Could not reach the Kubernetes API. Check cluster connectivity and TLS settings.")]
+    Connection,
+    #[error("The Kubernetes API rejected the credentials. Refresh them and retry.")]
+    Unauthorized,
+    #[error(
+        "Permission denied. The selected credentials need permission to list pods in this namespace."
+    )]
+    Forbidden,
+    #[error(
+        "The Kubernetes API could not find the namespace or pods endpoint. Check the namespace and server URL."
+    )]
+    NotFound,
+    #[error("The Kubernetes API is rate limiting pod requests. Wait briefly and retry.")]
+    RateLimited,
+    #[error(
+        "The Kubernetes API returned HTTP {0} while listing pods. Check the cluster and retry."
+    )]
+    Api(u16),
+    #[error("The Kubernetes API returned an invalid pod list. Check the server URL.")]
+    InvalidResponse,
+    #[error("The pod snapshot exceeded its size limit. Choose a smaller namespace.")]
+    SnapshotTooLarge,
+}
+
+pub async fn list_pods(mut config: Config) -> Result<Vec<PodSummary>, PodListError> {
+    let namespace = config.default_namespace.clone();
+    if namespace.is_empty()
+        || namespace.len() > 63
+        || namespace.starts_with('-')
+        || namespace.ends_with('-')
+        || !namespace
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+    {
+        return Err(PodListError::InvalidNamespace);
+    }
+    if has_credential_command(&config.auth_info) {
+        return Err(PodListError::CredentialCommandRequiresApproval);
+    }
+    config.default_retry = false;
+    let client = Client::try_from(config).map_err(|err| match err {
+        kube::Error::Auth(_) => PodListError::Credentials,
+        kube::Error::ProxyProtocolUnsupported { .. }
+        | kube::Error::ProxyProtocolDisabled { .. } => PodListError::UnsupportedProxy,
+        _ => PodListError::ClientSetup,
+    })?;
+
+    let request = Request::new(Pod::url_path(&(), Some(&namespace)))
+        .list(&ListParams::default().limit(MAX_PODS))
+        .map_err(|_| PodListError::InvalidNamespace)?;
+
+    let bytes = tokio::time::timeout(REQUEST_TIMEOUT, async {
+        let response = client
+            .send(request.map(Into::into))
+            .await
+            .map_err(|err| match err {
+                kube::Error::Auth(_) => PodListError::Credentials,
+                _ => PodListError::Connection,
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(match status.as_u16() {
+                401 => PodListError::Unauthorized,
+                403 => PodListError::Forbidden,
+                404 => PodListError::NotFound,
+                429 => PodListError::RateLimited,
+                code => PodListError::Api(code),
+            });
+        }
+        Limited::new(response.into_body(), MAX_RESPONSE_BYTES)
+            .collect()
+            .await
+            .map(|body| body.to_bytes())
+            .map_err(|err| {
+                if err.is::<LengthLimitError>() {
+                    PodListError::SnapshotTooLarge
+                } else {
+                    PodListError::Connection
+                }
+            })
+    })
+    .await
+    .map_err(|_| PodListError::Timeout)??;
+
+    let list: ObjectList<Pod> =
+        serde_json::from_slice(&bytes).map_err(|_| PodListError::InvalidResponse)?;
+    // simplify: one page per snapshot. Use bounded continuation requests if larger namespaces are needed.
+    if list.items.len() > MAX_PODS as usize
+        || list
+            .metadata
+            .continue_
+            .is_some_and(|token| !token.is_empty())
+    {
+        return Err(PodListError::SnapshotTooLarge);
+    }
+    let mut pods = list
+        .items
+        .into_iter()
+        .map(|pod| {
+            let name = pod
+                .metadata
+                .name
+                .filter(|name| !name.is_empty())
+                .ok_or(PodListError::InvalidResponse)?;
+            let status = pod.status.unwrap_or_default();
+            let restarts = status
+                .container_statuses
+                .into_iter()
+                .flatten()
+                .chain(status.init_container_statuses.into_iter().flatten())
+                .chain(status.ephemeral_container_statuses.into_iter().flatten())
+                .map(|container| u32::try_from(container.restart_count).unwrap_or_default())
+                .fold(0, u32::saturating_add);
+            Ok(PodSummary {
+                name,
+                namespace: namespace.clone(),
+                status: status.phase.unwrap_or_else(|| "Unknown".into()),
+                restarts,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    pods.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    Ok(pods)
+}
