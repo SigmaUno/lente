@@ -1,13 +1,11 @@
+mod browser;
 mod theme;
 
 use gpui_kit::assets::AllAssets;
-use gpui_kit::component::{
-    ActiveTheme, Root, Theme as KitTheme, ThemeMode as KitMode, button::Button,
-};
+use gpui_kit::component::{ActiveTheme, Root, button::Button};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use std::{rc::Rc, time::Duration};
-use theme::{Palette, REFRESH_INTERVAL, Theme, ThemeMode};
+use std::time::Duration;
 
 const INITIAL_ROWS: usize = 100_000;
 const ROWS_PER_TICK: usize = 100;
@@ -30,35 +28,7 @@ impl Smoke {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle().tab_stop(true);
         focus.focus(window, cx);
-        let fallback_mode = match KitMode::from(window.appearance()) {
-            KitMode::Light => ThemeMode::Light,
-            KitMode::Dark => ThemeMode::Dark,
-        };
-        let fallback = Palette::fallback(fallback_mode);
-        apply_palette(fallback, cx);
-        let executor = cx.background_executor().clone();
-        let theme_refresh = cx.spawn(async move |this, cx| {
-            let mut theme = executor
-                .spawn(async move { Theme::new(fallback_mode) })
-                .await;
-            let mut applied = fallback;
-            loop {
-                let palette = theme.palette();
-                if palette != applied {
-                    if this.update(cx, |_, cx| apply_palette(palette, cx)).is_err() {
-                        break;
-                    }
-                    applied = palette;
-                }
-                executor.timer(REFRESH_INTERVAL).await;
-                theme = executor
-                    .spawn(async move {
-                        theme.refresh();
-                        theme
-                    })
-                    .await;
-            }
-        });
+        let theme_refresh = theme::watch(window, cx);
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             loop {
@@ -142,30 +112,6 @@ impl Smoke {
         })
         .detach();
     }
-}
-
-fn apply_palette(palette: Palette, cx: &mut App) {
-    let theme = KitTheme::global_mut(cx);
-    let (mode, config) = match palette.mode {
-        ThemeMode::Light => (KitMode::Light, &mut theme.light_theme),
-        ThemeMode::Dark => (KitMode::Dark, &mut theme.dark_theme),
-    };
-    let colors = &mut Rc::make_mut(config).colors;
-    let hex = |color: u32| Some(format!("#{color:06x}").into());
-    colors.background = hex(palette.background);
-    colors.foreground = hex(palette.foreground);
-    colors.list = colors.background.clone();
-    colors.list_active = hex(palette.selection);
-    colors.selection = colors.list_active.clone();
-    colors.border = hex(palette.muted);
-    colors.input = colors.border.clone();
-    colors.ring = hex(palette.accent);
-    colors.button = hex(palette.surface);
-    colors.button_foreground = colors.foreground.clone();
-    colors.button_hover = colors.selection.clone();
-    colors.button_active = colors.selection.clone();
-    KitTheme::change(mode, None, cx);
-    cx.refresh_windows();
 }
 
 fn log_line(index: usize) -> String {
@@ -262,38 +208,49 @@ impl Render for Smoke {
 }
 
 fn main() {
-    gpui_kit::application().with_assets(AllAssets).run(|cx| {
-        gpui_kit::init(cx);
-        cx.bind_keys([
-            KeyBinding::new("ctrl-c", CopyRow, Some(KEY_CONTEXT)),
-            KeyBinding::new("ctrl-o", PickFile, Some(KEY_CONTEXT)),
-            KeyBinding::new("ctrl-q", Quit, None),
-        ]);
-        cx.on_action(|_: &Quit, cx| cx.quit());
-        let bounds = Bounds::centered(None, size(px(780.), px(520.)), cx);
-        cx.open_window(
-            WindowOptions {
-                app_id: Some("io.github.sigmauno.Lente".into()),
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Lente smoke".into()),
+    let smoke = std::env::args_os().skip(1).any(|arg| arg == "--smoke");
+    gpui_kit::application()
+        .with_assets(AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            cx.bind_keys([
+                KeyBinding::new("ctrl-c", CopyRow, Some(KEY_CONTEXT)),
+                KeyBinding::new("ctrl-o", PickFile, Some(KEY_CONTEXT)),
+                KeyBinding::new("ctrl-q", Quit, None),
+            ]);
+            cx.on_action(|_: &Quit, cx| cx.quit());
+            let bounds = Bounds::centered(None, size(px(780.), px(520.)), cx);
+            cx.open_window(
+                WindowOptions {
+                    app_id: Some("io.github.sigmauno.Lente".into()),
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(if smoke { "Lente smoke" } else { "Lente" }.into()),
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            },
-            |window, cx| {
-                if let Some(gpu) = window.gpu_specs() {
-                    eprintln!(
-                        "GPU: {} · {} {} · software={}",
-                        gpu.device_name, gpu.driver_name, gpu.driver_info, gpu.is_software_emulated
-                    );
-                }
-                let view = cx.new(|cx| Smoke::new(window, cx));
-                cx.new(|cx| Root::new(view, window, cx))
-            },
-        )
-        .expect("open Lente smoke window");
-    });
+                },
+                |window, cx| {
+                    if smoke {
+                        if let Some(gpu) = window.gpu_specs() {
+                            eprintln!(
+                                "GPU: {} · {} {} · software={}",
+                                gpu.device_name,
+                                gpu.driver_name,
+                                gpu.driver_info,
+                                gpu.is_software_emulated
+                            );
+                        }
+                        let view = cx.new(|cx| Smoke::new(window, cx));
+                        cx.new(|cx| Root::new(view, window, cx))
+                    } else {
+                        let view = cx.new(|cx| browser::Browser::new(window, cx));
+                        cx.new(|cx| Root::new(view, window, cx))
+                    }
+                },
+            )
+            .expect("open Lente window");
+        });
 }
 
 #[cfg(test)]
