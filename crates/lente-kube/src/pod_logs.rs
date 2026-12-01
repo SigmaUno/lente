@@ -4,14 +4,17 @@ use http_body_util::BodyExt;
 use k8s_openapi::api::core::v1::Pod;
 use kube::{
     Client, Config,
-    api::{LogParams, Request, Resource},
+    api::{GetParams, LogParams, Request, Resource},
 };
+use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-use crate::kubeconfig::has_credential_command;
+use crate::kubeconfig::{ExecTrustError, credential_refresh_error, has_credential_command};
 
-const TAIL_LINES: i64 = 500;
+use crate::resources::{ResourceListError, request_json, valid_resource_uid};
+
+pub(crate) const TAIL_LINES: i64 = 500;
 const MAX_LINE_BYTES: usize = 16 * 1024;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -20,6 +23,7 @@ pub struct PodLogOptions {
     pub container: String,
     pub previous: bool,
     pub follow: bool,
+    pub expected_uid: Option<String>,
 }
 
 #[derive(Debug, Error)]
@@ -30,6 +34,10 @@ pub enum PodLogError {
     InvalidPod,
     #[error("Select a container with a valid Kubernetes name.")]
     InvalidContainer,
+    #[error("The pod changed or no longer exists. Reopen its details before loading logs.")]
+    PodChanged,
+    #[error("Could not verify the selected pod before reading its logs.")]
+    PodVerification,
     #[error("Previous container logs cannot be followed.")]
     PreviousFollow,
     #[error(
@@ -38,6 +46,8 @@ pub enum PodLogError {
     CredentialCommandRequiresApproval,
     #[error("Could not load the configured Kubernetes credentials. Check the selected context.")]
     Credentials,
+    #[error("Could not refresh Kubernetes credentials. {0}")]
+    CredentialRefresh(ExecTrustError),
     #[error("The configured proxy is unsupported. Check the proxy settings for this context.")]
     UnsupportedProxy,
     #[error("Could not configure the Kubernetes client. Check the server URL and TLS settings.")]
@@ -54,6 +64,8 @@ pub enum PodLogError {
     NotFound,
     #[error("The Kubernetes API returned HTTP {0} for the pod log request.")]
     Api(u16),
+    #[error("The pod log snapshot exceeded its response limit.")]
+    SnapshotTooLarge,
     #[error("The pod log stream was interrupted. Open it again to retry.")]
     Interrupted,
 }
@@ -64,28 +76,91 @@ pub async fn stream_pod_logs(
     options: PodLogOptions,
     lines: mpsc::Sender<String>,
 ) -> Result<(), PodLogError> {
+    let namespace = config.default_namespace.clone();
+    stream_with(&namespace, pod, options, None, lines, || {
+        if has_credential_command(&config.auth_info) {
+            return Err(PodLogError::CredentialCommandRequiresApproval);
+        }
+        config.default_retry = false;
+        Client::try_from(config).map_err(|err| match err {
+            kube::Error::Auth(_) => PodLogError::Credentials,
+            kube::Error::ProxyProtocolUnsupported { .. }
+            | kube::Error::ProxyProtocolDisabled { .. } => PodLogError::UnsupportedProxy,
+            _ => PodLogError::ClientSetup,
+        })
+    })
+    .await
+}
+
+pub(crate) async fn stream_with_client(
+    client: &Client,
+    pod: &str,
+    options: PodLogOptions,
+    lines: mpsc::Sender<String>,
+) -> Result<(), PodLogError> {
+    stream_with(
+        client.default_namespace(),
+        pod,
+        options,
+        None,
+        lines,
+        || Ok(client.clone()),
+    )
+    .await
+}
+
+pub(crate) async fn stream_current_snapshot(
+    client: &Client,
+    pod: &str,
+    container: String,
+    pod_uid: String,
+    max_bytes: usize,
+    lines: mpsc::Sender<String>,
+) -> Result<(), PodLogError> {
+    let options = PodLogOptions {
+        container,
+        follow: false,
+        previous: false,
+        expected_uid: Some(pod_uid),
+    };
+    stream_with(
+        client.default_namespace(),
+        pod,
+        options,
+        Some(max_bytes),
+        lines,
+        || Ok(client.clone()),
+    )
+    .await
+}
+
+async fn stream_with(
+    namespace: &str,
+    pod: &str,
+    options: PodLogOptions,
+    max_bytes: Option<usize>,
+    lines: mpsc::Sender<String>,
+    client: impl FnOnce() -> Result<Client, PodLogError>,
+) -> Result<(), PodLogError> {
     forward_logs(
         async {
-            let (target, params) = log_request(&config.default_namespace, pod, options)?;
+            let uid = options.expected_uid.clone();
+            let (target, mut params) = log_request(namespace, pod, options)?;
+            params.limit_bytes = max_bytes.map(|limit| limit as i64);
             let request = target
                 .logs(pod, &params)
                 .map_err(|_| PodLogError::InvalidPod)?;
-            if has_credential_command(&config.auth_info) {
-                return Err(PodLogError::CredentialCommandRequiresApproval);
+            let client = client()?;
+            if let Some(uid) = &uid {
+                verify_pod(&client, &target, namespace, pod, uid).await?;
             }
-            config.default_retry = false;
-            let client = Client::try_from(config).map_err(|err| match err {
-                kube::Error::Auth(_) => PodLogError::Credentials,
-                kube::Error::ProxyProtocolUnsupported { .. }
-                | kube::Error::ProxyProtocolDisabled { .. } => PodLogError::UnsupportedProxy,
-                _ => PodLogError::ClientSetup,
-            })?;
             let response = tokio::time::timeout(OPEN_TIMEOUT, client.send(request.map(Into::into)))
                 .await
                 .map_err(|_| PodLogError::Timeout)?
                 .map_err(|err| match err {
                     kube::Error::Auth(_) => PodLogError::Credentials,
-                    _ => PodLogError::Connection,
+                    err => credential_refresh_error(&err)
+                        .map_or(PodLogError::Connection, PodLogError::CredentialRefresh),
                 })?;
             if !response.status().is_success() {
                 return Err(match response.status().as_u16() {
@@ -95,11 +170,49 @@ pub async fn stream_pod_logs(
                     code => PodLogError::Api(code),
                 });
             }
+            // The logs subresource accepts only a name. Check identity again before releasing any lines.
+            if let Some(uid) = &uid {
+                verify_pod(&client, &target, namespace, pod, uid).await?;
+            }
             Ok(response.into_body())
         },
         &lines,
+        max_bytes,
     )
     .await
+}
+
+async fn verify_pod(
+    client: &Client,
+    target: &Request,
+    namespace: &str,
+    pod: &str,
+    uid: &str,
+) -> Result<(), PodLogError> {
+    let request = target
+        .get_metadata(pod, &GetParams::default())
+        .map_err(|_| PodLogError::InvalidPod)?;
+    let current: Value = request_json(client, request, "Pod metadata")
+        .await
+        .map_err(|error| match error {
+            ResourceListError::Api { status: 404, .. } => PodLogError::PodChanged,
+            ResourceListError::Unauthorized => PodLogError::Unauthorized,
+            ResourceListError::CredentialRefresh(error) => PodLogError::CredentialRefresh(error),
+            _ => PodLogError::PodVerification,
+        })?;
+    if current["kind"].as_str() != Some("PartialObjectMetadata")
+        || current["apiVersion"].as_str() != Some("meta.k8s.io/v1")
+    {
+        return Err(PodLogError::PodVerification);
+    }
+    let metadata = &current["metadata"];
+    if metadata["namespace"].as_str() != Some(namespace)
+        || metadata["name"].as_str() != Some(pod)
+        || metadata["uid"].as_str() != Some(uid)
+    {
+        return Err(PodLogError::PodChanged);
+    }
+    Ok(())
 }
 
 fn log_request(
@@ -115,6 +228,13 @@ fn log_request(
     }
     if options.container.len() > 63 || !dns_label_chars(&options.container) {
         return Err(PodLogError::InvalidContainer);
+    }
+    if options
+        .expected_uid
+        .as_deref()
+        .is_some_and(|uid| !valid_resource_uid(uid))
+    {
+        return Err(PodLogError::PodChanged);
     }
     if options.previous && options.follow {
         return Err(PodLogError::PreviousFollow);
@@ -144,6 +264,7 @@ fn dns_label_chars(name: &str) -> bool {
 async fn forward_logs<B: BodyExt<Data: AsRef<[u8]>> + Unpin>(
     open: impl Future<Output = Result<B, PodLogError>>,
     lines: &mpsc::Sender<String>,
+    mut bytes_remaining: Option<usize>,
 ) -> Result<(), PodLogError> {
     tokio::select! {
         biased;
@@ -157,6 +278,9 @@ async fn forward_logs<B: BodyExt<Data: AsRef<[u8]>> + Unpin>(
                 let Some(data) = frame.data_ref() else {
                     continue;
                 };
+                if let Some(left) = &mut bytes_remaining {
+                    *left = left.checked_sub(data.as_ref().len()).ok_or(PodLogError::SnapshotTooLarge)?;
+                }
                 for segment in data.as_ref().split_inclusive(|&byte| byte == b'\n') {
                     let end = segment.ends_with(b"\n");
                     let bytes = &segment[..segment.len() - usize::from(end)];
@@ -201,6 +325,7 @@ mod tests {
             container: "sidecar".into(),
             previous,
             follow,
+            expected_uid: None,
         }
     }
 
@@ -261,6 +386,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn yields_logs_only_when_the_selected_identity_survives_stream_open() {
+        use http::Response;
+        use kube::client::Body;
+        use tower::service_fn;
+
+        for (before, after, expected) in [
+            ("old-uid", "old-uid", true),
+            ("old-uid", "replacement-uid", false),
+            ("replacement-uid", "old-uid", false),
+        ] {
+            let mut requests = 0;
+            let client = Client::new(
+                service_fn(move |request: http::Request<Body>| {
+                    requests += 1;
+                    let path = request.uri().path();
+                    let payload = match requests {
+                        1 | 3 => {
+                            assert_eq!(path, "/api/v1/namespaces/team/pods/web");
+                            assert!(
+                                request.headers()["accept"]
+                                    .to_str()
+                                    .unwrap()
+                                    .contains("PartialObjectMetadata")
+                            );
+                            let uid = if requests == 1 { before } else { after };
+                            serde_json::json!({
+                                "apiVersion":"meta.k8s.io/v1", "kind":"PartialObjectMetadata",
+                                "metadata":{"namespace":"team","name":"web","uid":uid},
+                            })
+                            .to_string()
+                        }
+                        2 if before == "old-uid" => {
+                            assert_eq!(path, "/api/v1/namespaces/team/pods/web/log");
+                            assert!(request.uri().query().unwrap().contains("container=sidecar"));
+                            "fixture line\n".into()
+                        }
+                        _ => panic!("unexpected request"),
+                    };
+                    ready(Ok::<_, std::convert::Infallible>(Response::new(
+                        Body::from(payload.into_bytes()),
+                    )))
+                }),
+                "team",
+            );
+            let (send, mut receive) = mpsc::channel(1);
+            let result = stream_with_client(
+                &client,
+                "web",
+                PodLogOptions {
+                    expected_uid: Some("old-uid".into()),
+                    ..options(false, false)
+                },
+                send,
+            )
+            .await;
+            if expected {
+                result.unwrap();
+                assert_eq!(receive.try_recv().unwrap(), "fixture line");
+            } else {
+                assert!(matches!(result, Err(PodLogError::PodChanged)));
+                assert!(receive.try_recv().is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn rejects_credential_commands_before_opening_a_connection() {
         let mut config = Config::new("https://cluster.invalid".parse().unwrap());
         config.auth_info.exec = Some(kube::config::ExecConfig::default());
@@ -286,7 +477,7 @@ mod tests {
         }
         drop(transport);
         let (lines, mut output) = mpsc::channel(5);
-        forward_logs(ready(Ok(body)), &lines).await.unwrap();
+        forward_logs(ready(Ok(body)), &lines, None).await.unwrap();
         assert_eq!(output.try_recv().unwrap(), "2026-11-30T00:00:00Z café");
         assert_eq!(output.try_recv().unwrap(), "");
         let oversized = output.try_recv().unwrap();
@@ -302,7 +493,7 @@ mod tests {
         transport.send_data(b"one\ntwo\n").await.unwrap();
         transport.send_data(b"three\n").await.unwrap();
         let (lines, mut output) = mpsc::channel(1);
-        let mut stream = std::pin::pin!(forward_logs(ready(Ok(body)), &lines));
+        let mut stream = std::pin::pin!(forward_logs(ready(Ok(body)), &lines, None));
 
         tokio::select! {
             biased;
@@ -321,9 +512,12 @@ mod tests {
     async fn cancels_while_opening_or_waiting_for_data() {
         let (_transport, body) = Channel::<&[u8]>::new(1);
         let (lines, mut output) = mpsc::channel(1);
-        let mut opening =
-            std::pin::pin!(forward_logs(pending::<Result<Channel<&[u8]>, _>>(), &lines));
-        let mut reading = std::pin::pin!(forward_logs(ready(Ok(body)), &lines));
+        let mut opening = std::pin::pin!(forward_logs(
+            pending::<Result<Channel<&[u8]>, _>>(),
+            &lines,
+            None
+        ));
+        let mut reading = std::pin::pin!(forward_logs(ready(Ok(body)), &lines, None));
         tokio::select! {
             biased;
             result = &mut opening => panic!("expected pending open: {result:?}"),
@@ -342,7 +536,7 @@ mod tests {
         transport.abort("private transport details");
         let (lines, mut output) = mpsc::channel(2);
         assert!(matches!(
-            forward_logs(ready(Ok(body)), &lines).await,
+            forward_logs(ready(Ok(body)), &lines, None).await,
             Err(PodLogError::Interrupted)
         ));
         assert_eq!(output.try_recv().unwrap(), "first");

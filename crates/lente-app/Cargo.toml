@@ -9,8 +9,6 @@ publish.workspace = true
 [dependencies]
 gpui-kit = "=0.6.6"
 lente-kube = { path = "../lente-kube" }
+tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 toml = "1.2.3"
-
-[dev-dependencies]
-tempfile = "3.27.0"

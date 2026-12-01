@@ -3825,14 +3825,19 @@ version = "0.1.0"
 dependencies = [
  "http",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "k8s-openapi",
  "kube",
+ "ring",
  "serde-saphyr 2.2.0",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tower",
+ "tracing",
+ "which",
 ]
 
 [[package]]

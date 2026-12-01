@@ -1,7 +1,7 @@
 mod browser;
+mod icon_assets;
 mod theme;
 
-use gpui_kit::assets::AllAssets;
 use gpui_kit::component::{ActiveTheme, Root, button::Button};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -210,7 +210,7 @@ impl Render for Smoke {
 fn main() {
     let smoke = std::env::args_os().skip(1).any(|arg| arg == "--smoke");
     gpui_kit::application()
-        .with_assets(AllAssets)
+        .with_assets(icon_assets::LenteIcons)
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.bind_keys([
@@ -218,8 +218,15 @@ fn main() {
                 KeyBinding::new("ctrl-o", PickFile, Some(KEY_CONTEXT)),
                 KeyBinding::new("ctrl-q", Quit, None),
             ]);
-            cx.on_action(|_: &Quit, cx| cx.quit());
-            let bounds = Bounds::centered(None, size(px(780.), px(520.)), cx);
+            if !smoke {
+                browser::init_keybindings(cx);
+            }
+            let window_size = if smoke {
+                size(px(780.), px(520.))
+            } else {
+                size(px(1120.), px(720.))
+            };
+            let bounds = Bounds::centered(None, window_size, cx);
             cx.open_window(
                 WindowOptions {
                     app_id: Some("io.github.sigmauno.Lente".into()),
@@ -232,6 +239,7 @@ fn main() {
                 },
                 |window, cx| {
                     if smoke {
+                        cx.on_action(|_: &Quit, cx| cx.quit());
                         if let Some(gpu) = window.gpu_specs() {
                             eprintln!(
                                 "GPU: {} · {} {} · software={}",
@@ -245,6 +253,23 @@ fn main() {
                         cx.new(|cx| Root::new(view, window, cx))
                     } else {
                         let view = cx.new(|cx| browser::Browser::new(window, cx));
+                        let browser = view.downgrade();
+                        window.on_window_should_close(cx, {
+                            let browser = browser.clone();
+                            move |_, cx| {
+                                browser
+                                    .read_with(cx, |view, cx| view.can_close(cx))
+                                    .unwrap_or(true)
+                            }
+                        });
+                        cx.on_action(move |_: &Quit, cx| {
+                            if browser
+                                .read_with(cx, |view, cx| view.can_close(cx))
+                                .unwrap_or(true)
+                            {
+                                cx.quit();
+                            }
+                        });
                         cx.new(|cx| Root::new(view, window, cx))
                     }
                 },

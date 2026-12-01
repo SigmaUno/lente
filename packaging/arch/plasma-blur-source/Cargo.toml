@@ -1,0 +1,16 @@
+[package]
+name = "lente-plasma-blur-source"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+wayland-protocols-plasma = { version = "=0.3.12", features = ["client"] }
+wayland-scanner = "=0.31.11"
+wayland-client = "=0.31.15"
+wayland-backend = { version = "=0.3.17", features = ["client_system", "dlopen", "log"] }
+wayland-protocols = { version = "=0.32.13", features = ["client", "staging", "unstable"] }
+wayland-sys = { version = "=0.31.11", features = ["client", "dlopen", "egl"] }

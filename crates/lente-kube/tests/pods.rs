@@ -93,12 +93,14 @@ async fn lists_pods_in_the_selected_namespace_and_reports_safe_errors() {
         [
             PodSummary {
                 name: "alpha".into(),
+                uid: None,
                 namespace: "test-namespace".into(),
                 status: "Unknown".into(),
                 restarts: 0,
             },
             PodSummary {
                 name: "zeta".into(),
+                uid: None,
                 namespace: "test-namespace".into(),
                 status: "Running".into(),
                 restarts: 5,

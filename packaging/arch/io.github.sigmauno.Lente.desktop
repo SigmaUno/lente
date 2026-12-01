@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Lente
+Comment=Browse and troubleshoot Kubernetes resources
+Exec=lente
+TryExec=lente
+Icon=io.github.sigmauno.Lente
+Terminal=false
+Categories=System;Monitor;
+Keywords=Kubernetes;Pods;Logs;Cluster;

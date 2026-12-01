@@ -1,32 +1,87 @@
-use std::{future::Future, sync::Arc};
+use std::{collections::HashMap, future::Future, path::PathBuf, sync::Arc};
 
 use gpui_kit::component::{
-    ActiveTheme, Disableable, IndexPath, StyledExt,
+    ActiveTheme, Disableable, IconName, IndexPath, Selectable, StyledExt,
     alert::Alert,
     button::Button,
     input::{Input, InputEvent, InputState},
     scroll::Scrollbar,
     searchable_list::SearchableVec,
-    select::{Select, SelectEvent, SelectState},
+    select::{SelectEvent, SelectState},
     spinner::Spinner,
-    tab::{Tab, TabBar},
+    tooltip::Tooltip,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use lente_kube::{
+    application_groups::{ApplicationGrouping, list_application_groups},
+    cluster_overview::{ClusterOverview, load_overview},
+    discovery::DiscoveredResource,
+    event_watch::watch_events,
+    generic_resources::GenericObjectSummary,
     kubeconfig::{KubeconfigInputError, TrustedKubeconfig},
-    pods::{PodListError, list_pods},
-    resources::{ResourceListError, list_deployments, list_events, list_namespaces, list_services},
+    pod_watch::watch_pods_from_config,
+    resource_metrics::{MetricsError, ResourceMetric},
+    resources::{
+        ResourceListError, ServiceSummary, list_deployments, list_events,
+        list_events_all_namespaces, list_namespaces, list_services,
+    },
+    session::KubeSession,
 };
 use tokio::{
     runtime::{Builder, Handle, Runtime},
     sync::oneshot,
 };
 
+mod applications;
+mod chrome;
+mod cluster_overview;
+mod command_palette;
+mod config_update;
+mod configmap_panel;
+mod credential_approval;
+mod csv_export;
+mod deployment_panel;
+mod events_refresh;
+mod file_export;
+mod generic_browser;
+mod helm_view;
+mod hotbar;
+mod locale;
+mod metrics;
+mod metrics_history;
+mod node_view;
 mod pod_panel;
+mod pod_watch_view;
+mod preferences;
+mod read_access;
 mod resources;
-use pod_panel::PodPanel;
-use resources::{ResourceKind, Resources, search_query};
+mod secret_view;
+mod service_panel;
+mod support_diagnostics;
+pub(crate) use command_palette::init_keybindings;
+use command_palette::{BROWSER_CONTEXT, DialogLayer, OpenCommandPalette};
+use config_update::ConfigUpdate;
+use credential_approval::CredentialApproval;
+use csv_export::CsvExport;
+use deployment_panel::{DeploymentPanel, DeploymentTarget};
+use events_refresh::EventsRefresh;
+use generic_browser::GenericBrowser;
+use helm_view::HelmView;
+use hotbar::{
+    ContextHotbar,
+    persistence::{self as hotbar_persistence, HotbarPreferences},
+};
+use locale::Locale;
+use metrics::MetricsKind;
+use metrics_history::MetricsHistory;
+use node_view::{NodeActions, NodeRequests, NodeView};
+use pod_panel::{PodDeleteEvent, PodPanel, PodTarget};
+use preferences::Preferences;
+use read_access::ReadAccess;
+use resources::{EventScope, ResourceKind, Resources, search_query};
+use secret_view::SecretView;
+use service_panel::{ServicePanel, same_service};
 
 const NAMESPACE_ERROR: &str =
     "Use up to 63 lowercase letters, digits, or hyphens. Start and end with a letter or digit.";
@@ -36,82 +91,219 @@ enum BrowserView {
     NoContexts,
     ChooseContext,
     LoadingResources,
+    CredentialsRequired,
+    Generic,
+    Overview(ClusterOverview),
+    Applications(ApplicationGrouping),
+    Metrics(Result<Vec<ResourceMetric>, MetricsError>),
+    Nodes(NodeView),
+    Secrets(SecretView),
+    Helm(HelmView),
     Ready(Resources),
-    PodsError(PodListError),
     ResourceError(ResourceListError),
     Problem(&'static str, &'static str),
 }
 
+struct SelectedDeployment {
+    panel: Entity<DeploymentPanel>,
+    _pod_opened: Subscription,
+}
+
+struct LoadedKubeconfig {
+    config: Arc<TrustedKubeconfig>,
+    path: Option<PathBuf>,
+    hotbar: ContextHotbar,
+}
+
+enum ConfigLoadMode {
+    Replace,
+    Reload,
+}
+
+enum ConfigLoadError {
+    Unreadable,
+    NoContexts,
+}
+
+impl LoadedKubeconfig {
+    fn load(path: Option<PathBuf>) -> Result<(Self, Vec<String>), ConfigLoadError> {
+        let config =
+            TrustedKubeconfig::load(path.as_deref()).map_err(|_| ConfigLoadError::Unreadable)?;
+        let contexts = config.contexts();
+        if contexts.is_empty() {
+            return Err(ConfigLoadError::NoContexts);
+        }
+        Ok((
+            Self {
+                config: Arc::new(config),
+                path,
+                hotbar: ContextHotbar::default(),
+            },
+            contexts,
+        ))
+    }
+    fn workspace_after_load(
+        &self,
+        names: &[String],
+        previous: Option<(&str, WorkspaceChoice)>,
+    ) -> (Option<usize>, WorkspaceChoice) {
+        if let Some((context, choice)) = previous
+            && let Some(index) = names.iter().position(|name| name == context)
+        {
+            return (Some(index), choice);
+        }
+        let default = self
+            .config
+            .current_context()
+            .and_then(|context| names.iter().position(|name| name == context));
+        (default, WorkspaceChoice::default())
+    }
+}
+
+struct WorkspaceChoice {
+    kind: ResourceKind,
+    namespace_override: Option<String>,
+    search_text: SharedString,
+}
+
+impl Default for WorkspaceChoice {
+    fn default() -> Self {
+        Self {
+            kind: ResourceKind::Overview,
+            namespace_override: None,
+            search_text: SharedString::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ContextWorkspaces(HashMap<String, WorkspaceChoice>);
+
+impl ContextWorkspaces {
+    fn switch(
+        &mut self,
+        previous: Option<(String, WorkspaceChoice)>,
+        next: Option<&str>,
+    ) -> WorkspaceChoice {
+        if let Some((context, choice)) = previous {
+            self.0.insert(context, choice);
+        }
+        next.and_then(|context| self.0.remove(context))
+            .unwrap_or_default()
+    }
+}
+
 pub(crate) struct Browser {
+    focus: FocusHandle,
+    locale: Locale,
     contexts: Entity<SelectState<SearchableVec<String>>>,
     namespace_input: Entity<InputState>,
     search_input: Entity<InputState>,
-    kubeconfig: Option<Arc<TrustedKubeconfig>>,
+    kubeconfig: Option<LoadedKubeconfig>,
+    config_task: Option<Task<()>>,
+    config_error: Option<&'static str>,
+    config_update: ConfigUpdate,
+    preferences: Preferences,
+    hotbar_preferences: HotbarPreferences,
+    csv_export: CsvExport,
+    credentials: CredentialApproval,
     context: Option<String>,
+    workspaces: ContextWorkspaces,
     namespace_override: Option<String>,
     effective_namespace: Option<String>,
     invalid_namespace: bool,
     kind: ResourceKind,
+    event_scope: EventScope,
+    events_refresh: EventsRefresh,
+    metrics_kind: MetricsKind,
+    metrics_revision: u64,
+    resource_revision: u64,
+    metrics_history: MetricsHistory,
+    node_actions: NodeActions,
+    node_requests: NodeRequests,
     view: BrowserView,
     list_scroll: ScrollHandle,
     list_focus: FocusHandle,
+    deployment: Option<SelectedDeployment>,
+    service: Option<Entity<ServicePanel>>,
+    generic: Option<Entity<GenericBrowser>>,
+    _generic_pod_opened: Option<Subscription>,
     pod: Option<Entity<PodPanel>>,
+    pod_delete_events: Option<Subscription>,
     request: Option<Task<()>>,
     runtime: Runtime,
     _theme_refresh: Task<()>,
-    _subscriptions: [Subscription; 3],
+    _context_selection: Subscription,
+    _namespace_subscription: Subscription,
+    _search_subscription: Subscription,
 }
 
 impl Browser {
+    pub(crate) fn can_close(&self, cx: &App) -> bool {
+        !self.mutation_scope_locked(cx)
+    }
+
+    fn pod_delete_locked(&self, cx: &App) -> bool {
+        self.pod
+            .as_ref()
+            .is_some_and(|pod| pod.read(cx).delete_applying())
+    }
+
+    fn mutation_scope_locked(&self, cx: &App) -> bool {
+        self.node_actions.drain_scope_locked() || self.pod_delete_locked(cx)
+    }
+
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let contexts = cx.new(|cx| {
-            SelectState::new(SearchableVec::from(Vec::new()), None, window, cx).searchable(true)
-        });
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let (contexts, context_selection) = Self::context_picker(Vec::new(), None, window, cx);
         let namespace_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Use context default"));
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search by name"));
-        let subscriptions = [
-            cx.subscribe_in(
-                &contexts,
-                window,
-                |this, _, SelectEvent::Confirm(context), window, cx| {
-                    if this.context != *context {
-                        this.context.clone_from(context);
-                        this.namespace_override = None;
-                        this.effective_namespace = None;
-                        this.invalid_namespace = false;
-                        this.namespace_input
-                            .update(cx, |input, cx| input.set_value("", window, cx));
-                        this.refresh(cx);
-                    }
-                },
-            ),
+        let (search_input, search_subscription) =
+            Self::new_search_input(SharedString::default(), window, cx);
+        let namespace_subscription =
             cx.subscribe_in(&namespace_input, window, |this, _, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.apply_namespace(window, cx);
                 }
-            }),
-            cx.subscribe(&search_input, |this, _, event, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.list_scroll.set_offset(point(px(0.), px(0.)));
-                    cx.notify();
-                }
-            }),
-        ];
+            });
         let mut this = Self {
+            focus,
+            locale: Locale::load(),
             contexts,
             namespace_input,
             search_input,
             kubeconfig: None,
+            config_task: None,
+            config_error: None,
+            config_update: ConfigUpdate::default(),
+            preferences: Preferences::new(),
+            hotbar_preferences: HotbarPreferences::default(),
+            csv_export: CsvExport::default(),
+            credentials: CredentialApproval::default(),
             context: None,
+            workspaces: ContextWorkspaces::default(),
             namespace_override: None,
             effective_namespace: None,
             invalid_namespace: false,
-            kind: ResourceKind::Pods,
+            kind: ResourceKind::Overview,
+            event_scope: EventScope::default(),
+            events_refresh: EventsRefresh::default(),
+            metrics_kind: MetricsKind::default(),
+            metrics_revision: 0,
+            resource_revision: 0,
+            metrics_history: MetricsHistory::default(),
+            node_actions: NodeActions::default(),
+            node_requests: NodeRequests::default(),
             view: BrowserView::LoadingConfig,
             list_scroll: ScrollHandle::default(),
             list_focus: cx.focus_handle().tab_stop(true),
+            deployment: None,
+            service: None,
+            generic: None,
+            _generic_pod_opened: None,
             pod: None,
+            pod_delete_events: None,
             request: None,
             runtime: Builder::new_multi_thread()
                 .worker_threads(1)
@@ -119,54 +311,311 @@ impl Browser {
                 .build()
                 .expect("start Kubernetes runtime"),
             _theme_refresh: crate::theme::watch(window, cx),
-            _subscriptions: subscriptions,
+            _context_selection: context_selection,
+            _namespace_subscription: namespace_subscription,
+            _search_subscription: search_subscription,
         };
-        this.load_config(window, cx);
+        this.load_config(None, ConfigLoadMode::Replace, window, cx);
         this
     }
 
-    fn load_config(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.view = BrowserView::LoadingConfig;
-        let load = cx.background_spawn(async { TrustedKubeconfig::load(None) });
-        self.request = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = load.await;
+    fn context_picker(
+        names: Vec<String>,
+        current: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<SelectState<SearchableVec<String>>>, Subscription) {
+        let picker = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::from(names),
+                current.map(IndexPath::new),
+                window,
+                cx,
+            )
+            .searchable(true)
+        });
+        let selection = cx.subscribe_in(
+            &picker,
+            window,
+            |this, source, SelectEvent::Confirm(context), window, cx| {
+                if this.contexts.entity_id() == source.entity_id() {
+                    this.switch_context(context.clone(), window, cx);
+                }
+            },
+        );
+        (picker, selection)
+    }
+
+    fn new_search_input(
+        text: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<InputState>, Subscription) {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search by name")
+                .default_value(text)
+        });
+        let subscription = cx.subscribe(&input, |this, source, event, cx| {
+            if current_search_change(this.search_input.entity_id(), source.entity_id(), event) {
+                if let BrowserView::Helm(HelmView::Rows(rows)) = &mut this.view {
+                    rows.select(None);
+                }
+                this.list_scroll.set_offset(point(px(0.), px(0.)));
+                cx.notify();
+            }
+        });
+        (input, subscription)
+    }
+
+    fn switch_context(
+        &mut self,
+        context: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.mutation_scope_locked(cx) || self.context == context {
+            return false;
+        }
+        let previous = self
+            .context
+            .take()
+            .map(|context| (context, self.workspace_choice(cx)));
+        let choice = self.workspaces.switch(previous, context.as_deref());
+        self.context = context;
+        self.load_workspace(choice, window, cx);
+        true
+    }
+
+    fn workspace_choice(&self, cx: &Context<Self>) -> WorkspaceChoice {
+        WorkspaceChoice {
+            kind: self.kind,
+            namespace_override: self.namespace_override.clone(),
+            search_text: self.search_input.read(cx).value(),
+        }
+    }
+
+    fn load_workspace(
+        &mut self,
+        mut choice: WorkspaceChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.context.is_some()
+            && let Some(kind) = self.preferences.pending_startup_view.take()
+        {
+            choice.kind = kind;
+        }
+        self.clear_scope_data();
+        self.metrics_kind = MetricsKind::default();
+        self.namespace_override = choice.namespace_override;
+        self.effective_namespace
+            .clone_from(&self.namespace_override);
+        self.invalid_namespace = false;
+        self.namespace_input.update(cx, |input, cx| {
+            input.set_value(
+                self.namespace_override.as_deref().unwrap_or_default(),
+                window,
+                cx,
+            )
+        });
+        self.kind = choice.kind;
+        (self.search_input, self._search_subscription) =
+            Self::new_search_input(choice.search_text, window, cx);
+        self.load_resources(false, cx);
+    }
+
+    fn clear_scope_data(&mut self) {
+        self.event_scope = EventScope::default();
+        self.credentials.clear();
+        self.metrics_history = MetricsHistory::default();
+        self.csv_export = CsvExport::default();
+        self.node_requests.clear();
+    }
+
+    fn can_load_config(&self, cx: &App) -> bool {
+        self.config_task.is_none()
+            && self.hotbar_preferences.task.is_none()
+            && !self.mutation_scope_locked(cx)
+    }
+
+    fn reload_config(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(loaded) = &self.kubeconfig {
+            self.load_config(loaded.path.clone(), ConfigLoadMode::Reload, window, cx);
+        }
+    }
+
+    fn choose_config(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.can_load_config(cx) {
+            return;
+        }
+        self.config_error = None;
+        let response = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose a kubeconfig file".into()),
+        });
+        self.config_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = response.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                this.config_task = None;
                 match result {
-                    Ok(kubeconfig) => {
-                        let mut names = kubeconfig.contexts();
-                        names.retain(|name| !name.is_empty());
-                        let current = kubeconfig
-                            .current_context()
-                            .and_then(|current| names.iter().position(|name| name == current));
-                        this.context = current.map(|index| names[index].clone());
-                        if names.is_empty() {
-                            this.view = BrowserView::NoContexts;
-                        } else {
-                            this.contexts.update(cx, |state, cx| {
-                                state.set_items(SearchableVec::from(names), window, cx);
-                                state.set_selected_index(current.map(IndexPath::new), window, cx);
-                            });
-                            this.kubeconfig = Some(Arc::new(kubeconfig));
+                    Ok(Ok(paths)) => {
+                        if let Some(path) = paths.and_then(|paths| paths.into_iter().next()) {
+                            this.load_config(Some(path), ConfigLoadMode::Replace, window, cx);
                         }
                     }
-                    Err(_) => {
-                        this.view = BrowserView::Problem(
-                            "Could not load kubeconfig",
-                            "Check KUBECONFIG or ~/.kube/config, then reload.",
-                        );
-                    }
+                    _ => this.config_error = Some("The file picker was unavailable. Try again."),
                 }
                 cx.notify();
-                if this.kubeconfig.is_some() {
-                    this.refresh(cx);
-                }
             });
         }));
         cx.notify();
     }
 
+    fn load_config(
+        &mut self,
+        path: Option<PathBuf>,
+        mode: ConfigLoadMode,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_load_config(cx) {
+            return;
+        }
+        self.config_error = None;
+        if self.kubeconfig.is_none() {
+            self.view = BrowserView::LoadingConfig;
+        }
+        let explicit = path.is_some();
+        let preferences_path = if self.kubeconfig.is_none() {
+            self.preferences.path.clone()
+        } else {
+            None
+        };
+        let pins_path = self
+            .preferences
+            .path
+            .as_deref()
+            .map(hotbar_persistence::pins_path);
+        let load = cx.background_spawn(async move {
+            LoadedKubeconfig::load(path).map(|(mut loaded, names)| {
+                if let Some(path) = pins_path {
+                    loaded.hotbar = hotbar_persistence::restore(&path, &loaded.config, &names);
+                }
+                let startup_view = preferences_path
+                    .as_deref()
+                    .and_then(preferences::read_startup_view);
+                (loaded, names, startup_view)
+            })
+        });
+        self.config_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = load.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.config_task = None;
+                match result {
+                    Ok((loaded, names, startup_view)) => {
+                        let previous = match mode {
+                            ConfigLoadMode::Reload => this.context.as_deref().map(|context| {
+                                (context, this.workspace_choice(cx))
+                            }),
+                            ConfigLoadMode::Replace => None,
+                        };
+                        let (current, choice) = loaded.workspace_after_load(&names, previous);
+                        this.context = current.map(|index| names[index].clone());
+                        (this.contexts, this._context_selection) =
+                            Self::context_picker(names, current, window, cx);
+                        this.kubeconfig = Some(loaded);
+                        this.watch_config_source(cx);
+                        this.workspaces = ContextWorkspaces::default();
+                        this.hotbar_preferences = HotbarPreferences::default();
+                        this.preferences.pending_startup_view = startup_view;
+                        this.load_workspace(choice, window, cx);
+                        this.contexts.update(cx, |picker, cx| picker.focus(window, cx));
+                    }
+                    Err(ConfigLoadError::NoContexts) if this.kubeconfig.is_none() => {
+                        this.view = BrowserView::NoContexts;
+                    }
+                    Err(error) => {
+                        let message = match error {
+                            ConfigLoadError::NoContexts => "The requested kubeconfig has no contexts.",
+                            ConfigLoadError::Unreadable if explicit => {
+                                "Check that the chosen file is readable and contains a valid kubeconfig."
+                            }
+                            ConfigLoadError::Unreadable => {
+                                "Check KUBECONFIG or ~/.kube/config, then try again."
+                            }
+                        };
+                        if this.kubeconfig.is_some() {
+                            this.config_error = Some(message);
+                        } else {
+                            this.view = BrowserView::Problem("Could not load kubeconfig", message);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn kubeconfig(&self) -> Option<Arc<TrustedKubeconfig>> {
+        self.kubeconfig.as_ref().map(|loaded| loaded.config.clone())
+    }
+
+    fn config_source(&self, cx: &Context<Self>) -> impl IntoElement {
+        let changing = self.config_task.is_some();
+        let disabled = !self.can_load_config(cx);
+        let path = self
+            .kubeconfig
+            .as_ref()
+            .and_then(|loaded| loaded.path.as_ref());
+        let label = match path {
+            Some(path) => format!("Kubeconfig · {}", path.display()),
+            None if self.kubeconfig.is_some() => "Kubeconfig · KUBECONFIG or ~/.kube/config".into(),
+            None => "No kubeconfig loaded".into(),
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .id("kubeconfig-source")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(label.clone())
+                    .when(path.is_some(), |view| {
+                        view.tooltip(move |window, cx| {
+                            Tooltip::new(label.clone()).build(window, cx)
+                        })
+                    }),
+            )
+            .when(changing && self.kubeconfig.is_some(), |view| {
+                view.child(Spinner::new())
+            })
+            .child(
+                Button::new("choose-kubeconfig")
+                    .label("Choose kubeconfig…")
+                    .disabled(disabled)
+                    .on_click(cx.listener(|this, _, window, cx| this.choose_config(window, cx))),
+            )
+            .when(path.is_some() || self.kubeconfig.is_none(), |view| {
+                view.child(
+                    Button::new("default-kubeconfig")
+                        .label("Use defaults")
+                        .disabled(disabled)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.load_config(None, ConfigLoadMode::Replace, window, cx)
+                        })),
+                )
+            })
+    }
+
     fn apply_namespace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.context.is_none() {
+        if self.context.is_none() || self.mutation_scope_locked(cx) {
             return;
         }
         let value = self.namespace_input.read(cx).value();
@@ -184,24 +633,58 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.mutation_scope_locked(cx) {
+            return;
+        }
         self.invalid_namespace = false;
         self.namespace_input.update(cx, |input, cx| {
             input.set_value(namespace.unwrap_or_default(), window, cx)
         });
-        self.namespace_override = namespace.map(str::to_owned);
-        self.effective_namespace
-            .clone_from(&self.namespace_override);
-        self.refresh(cx);
+        let scope_changed = self.namespace_override.as_deref() != namespace;
+        if scope_changed {
+            self.clear_scope_data();
+            self.namespace_override = namespace.map(str::to_owned);
+            self.effective_namespace
+                .clone_from(&self.namespace_override);
+            self.load_resources(false, cx);
+        } else {
+            self.refresh(cx);
+        }
     }
 
     fn set_kind(&mut self, kind: ResourceKind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kind == ResourceKind::Events {
+            self.csv_export = CsvExport::default();
+        }
         self.kind = kind;
+        self.event_scope = EventScope::default();
         self.search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
     }
 
+    fn show_kind(&mut self, kind: ResourceKind, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.mutation_scope_locked(cx) && self.context.is_some() && self.kind != kind {
+            self.set_kind(kind, window, cx);
+            self.load_resources(false, cx);
+        }
+    }
+
+    fn set_event_scope(&mut self, scope: EventScope, cx: &mut Context<Self>) {
+        if self.kind != ResourceKind::Events
+            || self.context.is_none()
+            || self.mutation_scope_locked(cx)
+            || self.event_scope == scope
+        {
+            return;
+        }
+        self.event_scope = scope;
+        self.csv_export = CsvExport::default();
+        self.load_resources(false, cx);
+    }
+
     fn use_namespace(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if namespace_override(name) != Ok(Some(name))
+        if self.mutation_scope_locked(cx)
+            || namespace_override(name) != Ok(Some(name))
             || !matches!(&self.view, BrowserView::Ready(Resources::Namespaces(items))
                 if items.iter().any(|item| item.name == name))
         {
@@ -214,17 +697,113 @@ impl Browser {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.pod = None;
-        self.list_scroll = ScrollHandle::default();
+        if self.node_actions.applying() || self.mutation_scope_locked(cx) {
+            return;
+        }
+        if self.kind == ResourceKind::Events && self.events_refresh.request_now() {
+            return;
+        }
+        let restart_pods = self.kind == ResourceKind::Pods
+            && matches!(self.view, BrowserView::Ready(Resources::Pods(_)));
+        self.load_resources(restart_pods, cx);
+    }
+
+    fn load_resources(&mut self, restart_pods: bool, cx: &mut Context<Self>) {
+        if self.mutation_scope_locked(cx) {
+            return;
+        }
+        self.node_requests.clear();
+        self.node_actions.clear();
+        self.metrics_revision = self.metrics_revision.wrapping_add(1);
+        let metrics_revision = self.metrics_revision;
+        self.resource_revision = self.resource_revision.wrapping_add(1);
+        let resource_revision = self.resource_revision;
+        if !restart_pods {
+            self.clear_deployment(cx);
+            self.clear_service(cx);
+            self.clear_pod(cx);
+            self.list_scroll = ScrollHandle::default();
+        }
+        self.clear_generic(cx);
+        self.events_refresh = EventsRefresh::default();
         drop(self.request.take());
-        let (Some(kubeconfig), Some(context)) = (self.kubeconfig.clone(), self.context.clone())
-        else {
+        let (Some(kubeconfig), Some(context)) = (self.kubeconfig(), self.context.clone()) else {
             self.view = BrowserView::ChooseContext;
             cx.notify();
             return;
         };
-        self.view = BrowserView::LoadingResources;
+        if restart_pods && let BrowserView::Ready(Resources::Pods(watch)) = &mut self.view {
+            watch.restarting();
+        } else {
+            self.view = BrowserView::LoadingResources;
+        }
         let kind = self.kind;
+        let event_scope = self.event_scope;
+        let session = self.credentials.session().filter(|session| {
+            let scope = session.scope();
+            scope.context == context
+                && self
+                    .namespace_override
+                    .as_deref()
+                    .is_none_or(|namespace| scope.namespace == namespace)
+        });
+        if let Some(session) = session.cloned() {
+            self.effective_namespace = Some(session.scope().namespace.to_owned());
+            if kind == ResourceKind::Pods {
+                self.watch_pods(
+                    move |updates| async move { session.watch_pods(updates).await },
+                    cx,
+                );
+                return;
+            }
+            if kind == ResourceKind::Metrics {
+                self.fetch_metrics(ReadAccess::Approved(session), cx);
+                return;
+            }
+            if kind == ResourceKind::Events {
+                let watch_session = session.clone();
+                self.fetch_events(
+                    event_scope,
+                    move || {
+                        let session = session.clone();
+                        async move {
+                            match event_scope {
+                                EventScope::ActiveNamespace => session.list_events().await,
+                                EventScope::AllNamespaces => {
+                                    session.list_events_all_namespaces().await
+                                }
+                            }
+                        }
+                    },
+                    move |updates| {
+                        let session = watch_session.clone();
+                        async move {
+                            session
+                                .watch_events(event_scope == EventScope::AllNamespaces, updates)
+                                .await
+                        }
+                    },
+                    cx,
+                );
+                return;
+            }
+            let response = run_on_tokio(self.runtime.handle(), list_session(kind, session));
+            self.request = Some(cx.spawn(async move |this, cx| {
+                let result = response.await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.resource_revision != resource_revision {
+                        return;
+                    }
+                    this.view = result.unwrap_or(BrowserView::Problem(
+                        "Could not load resources",
+                        "Refresh to try again.",
+                    ));
+                    cx.notify();
+                });
+            }));
+            cx.notify();
+            return;
+        }
         let namespace = self.namespace_override.clone();
         let select =
             cx.background_spawn(
@@ -236,27 +815,105 @@ impl Browser {
                 Ok(config) => config,
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
+                        if this.resource_revision != resource_revision
+                            || (kind == ResourceKind::Metrics
+                                && (this.kind != ResourceKind::Metrics
+                                    || this.metrics_revision != metrics_revision))
+                        {
+                            return;
+                        }
+                        this.clear_pod(cx);
                         this.view = config_problem(error);
                         cx.notify();
                     });
                     return;
                 }
             };
-            if this
-                .update(cx, |this, cx| {
-                    this.effective_namespace = Some(config.default_namespace.clone());
+            let namespace = config.default_namespace.clone();
+            if kind == ResourceKind::Pods {
+                let _ = this.update(cx, |this, cx| {
+                    if this.resource_revision == resource_revision {
+                        this.effective_namespace = Some(namespace);
+                        this.watch_pods(move |updates| watch_pods_from_config(config, updates), cx);
+                    }
+                });
+                return;
+            }
+            if kind == ResourceKind::Metrics {
+                let _ = this.update(cx, |this, cx| {
+                    if this.kind != ResourceKind::Metrics
+                        || this.metrics_revision != metrics_revision
+                    {
+                        return;
+                    }
+                    this.effective_namespace = Some(namespace);
+                    if let Some(access) = this.read_access() {
+                        this.fetch_metrics(access, cx);
+                    } else {
+                        this.view =
+                            BrowserView::Problem("Could not load metrics", "Refresh to try again.");
+                        cx.notify();
+                    }
+                });
+                return;
+            }
+            if kind == ResourceKind::Events {
+                let _ = this.update(cx, |this, cx| {
+                    if this.resource_revision == resource_revision {
+                        this.effective_namespace = Some(namespace);
+                        let watch_config = config.clone();
+                        this.fetch_events(
+                            event_scope,
+                            move || {
+                                let config = config.clone();
+                                async move {
+                                    match event_scope {
+                                        EventScope::ActiveNamespace => list_events(config).await,
+                                        EventScope::AllNamespaces => {
+                                            list_events_all_namespaces(config).await
+                                        }
+                                    }
+                                }
+                            },
+                            move |updates| {
+                                let config = watch_config.clone();
+                                async move {
+                                    watch_events(
+                                        config,
+                                        event_scope == EventScope::AllNamespaces,
+                                        updates,
+                                    )
+                                    .await
+                                }
+                            },
+                            cx,
+                        );
+                    }
+                });
+                return;
+            }
+            if !matches!(
+                this.update(cx, |this, cx| {
+                    if this.resource_revision != resource_revision {
+                        return false;
+                    }
+                    this.effective_namespace = Some(namespace);
                     cx.notify();
-                })
-                .is_err()
-            {
+                    true
+                }),
+                Ok(true)
+            ) {
                 return;
             }
             let result = run_on_tokio(&runtime, async move {
                 match kind {
-                    ResourceKind::Pods => list_pods(config)
-                        .await
-                        .map(Resources::Pods)
-                        .map_err(BrowserView::PodsError),
+                    ResourceKind::Pods => unreachable!("pods are watched"),
+                    ResourceKind::Metrics => unreachable!("metrics use ReadAccess"),
+                    ResourceKind::Overview => {
+                        return load_overview(config)
+                            .await
+                            .map_or_else(BrowserView::ResourceError, BrowserView::Overview);
+                    }
                     ResourceKind::Deployments => list_deployments(config)
                         .await
                         .map(Resources::Deployments)
@@ -265,20 +922,37 @@ impl Browser {
                         .await
                         .map(Resources::Services)
                         .map_err(BrowserView::ResourceError),
+                    ResourceKind::Applications => {
+                        return applications::from_result(list_application_groups(config).await);
+                    }
                     ResourceKind::Namespaces => list_namespaces(config)
                         .await
                         .map(Resources::Namespaces)
                         .map_err(BrowserView::ResourceError),
-                    ResourceKind::Events => list_events(config)
-                        .await
-                        .map(Resources::Events)
-                        .map_err(BrowserView::ResourceError),
+                    ResourceKind::Nodes => {
+                        return BrowserView::Nodes(node_view::list_nodes(config).await.into());
+                    }
+                    ResourceKind::Events => unreachable!("events use scoped refresh"),
+                    ResourceKind::Generic => return BrowserView::Generic,
+                    ResourceKind::Secrets => {
+                        return BrowserView::Secrets(
+                            secret_view::list_secret_metadata(config).await.into(),
+                        );
+                    }
+                    ResourceKind::Helm => {
+                        return BrowserView::Helm(
+                            helm_view::list_helm_revisions(config).await.into(),
+                        );
+                    }
                 }
                 .map(BrowserView::Ready)
                 .unwrap_or_else(|error| error)
             })
             .await;
             let _ = this.update(cx, |this, cx| {
+                if this.resource_revision != resource_revision {
+                    return;
+                }
                 this.view = result.unwrap_or(BrowserView::Problem(
                     "Could not load resources",
                     "Refresh to try again.",
@@ -289,81 +963,396 @@ impl Browser {
         cx.notify();
     }
 
+    fn read_access(&self) -> Option<ReadAccess> {
+        let context = self.context.as_ref()?;
+        let namespace = self.effective_namespace.as_ref()?;
+        if let Some(session) = self.credentials.session() {
+            let scope = session.scope();
+            return (scope.context == context && scope.namespace == namespace)
+                .then(|| ReadAccess::Approved(session.clone()));
+        }
+        Some(ReadAccess::Static {
+            kubeconfig: self.kubeconfig()?,
+            context: context.clone(),
+            namespace: namespace.clone(),
+        })
+    }
+
     fn scroll_list(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.list_focus.is_focused(window) || event.keystroke.modifiers != Modifiers::default()
-        {
-            return;
-        }
-        let max = self.list_scroll.max_offset();
-        let page = self.list_scroll.bounds().size.height;
-        let mut offset = self.list_scroll.offset();
-        match event.keystroke.key.as_str() {
-            "up" => offset.y += px(32.),
-            "down" => offset.y -= px(32.),
-            "left" => offset.x += px(32.),
-            "right" => offset.x -= px(32.),
-            "pageup" => offset.y += page,
-            "pagedown" => offset.y -= page,
-            "home" => offset.y = px(0.),
-            "end" => offset.y = -max.y,
-            _ => return,
-        }
-        self.list_scroll.set_offset(point(
-            offset.x.clamp(-max.x, px(0.)),
-            offset.y.clamp(-max.y, px(0.)),
-        ));
-        cx.stop_propagation();
-        cx.notify();
+        scroll_table(&self.list_scroll, &self.list_focus, event, window, cx);
     }
 
     fn open_pod(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(&self.view, BrowserView::Ready(Resources::Pods(pods))
-            if pods.iter().any(|pod| pod.name == name))
-        {
+        let BrowserView::Ready(Resources::Pods(watch)) = &self.view else {
+            return;
+        };
+        let Some(pod) = watch
+            .snapshot()
+            .and_then(|pods| pods.iter().find(|pod| pod.name == name))
+        else {
+            return;
+        };
+        self.inspect_pod(
+            PodTarget {
+                name: name.into(),
+                expected_uid: pod.uid.clone(),
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn inspect_pod(&mut self, target: PodTarget, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pod_delete_locked(cx) {
             return;
         }
         if self
             .pod
             .as_ref()
-            .is_some_and(|pod| pod.read(cx).name == name)
+            .is_some_and(|pod| pod.read(cx).target == target)
         {
             return;
         }
-        let (Some(kubeconfig), Some(context), Some(namespace)) = (
-            self.kubeconfig.clone(),
-            self.context.clone(),
-            self.effective_namespace.clone(),
-        ) else {
+        let Some(access) = self.read_access() else {
             return;
         };
-        self.pod = Some(cx.new(|cx| {
-            PodPanel::new(
-                name.into(),
-                kubeconfig,
-                context,
-                namespace,
-                self.runtime.handle().clone(),
-                window,
-                cx,
-            )
+        self.clear_pod(cx);
+        let pod =
+            cx.new(|cx| PodPanel::new(target, access, self.runtime.handle().clone(), window, cx));
+        self.pod_delete_events = Some(cx.subscribe(&pod, |this, source, event, cx| {
+            if !this
+                .pod
+                .as_ref()
+                .is_some_and(|panel| panel.entity_id() == source.entity_id())
+            {
+                return;
+            }
+            if let PodDeleteEvent::Confirm(revision) = event {
+                if this.config_task.is_some() || this.mutation_scope_locked(cx) {
+                    return;
+                }
+                source.update(cx, |panel, cx| {
+                    panel.confirm_delete(
+                        *revision,
+                        this.context.as_deref(),
+                        this.effective_namespace.as_deref(),
+                        cx,
+                    );
+                });
+            }
+            cx.notify();
         }));
+        self.pod = Some(pod);
         cx.notify();
+    }
+
+    fn clear_pod(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.pod_delete_locked(cx) {
+            return false;
+        }
+        self.pod_delete_events = None;
+        if let Some(pod) = self.pod.take() {
+            pod.update(cx, |pod, _| pod.cancel());
+            return true;
+        }
+        false
+    }
+
+    fn clear_deployment(&mut self, cx: &mut Context<Self>) {
+        if let Some(deployment) = self.deployment.take() {
+            deployment.panel.update(cx, |panel, _| panel.cancel());
+        }
+    }
+
+    fn clear_service(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.service.take() {
+            panel.update(cx, |panel, _| panel.cancel());
+        }
+    }
+
+    fn clear_generic(&mut self, cx: &mut Context<Self>) {
+        if let Some(generic) = self.generic.take() {
+            self._generic_pod_opened = None;
+            generic.update(cx, |generic, cx| generic.cancel(cx));
+        }
+    }
+
+    fn inspect_application_workload(
+        &mut self,
+        resource: DiscoveredResource,
+        object: GenericObjectSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pod_delete_locked(cx) {
+            return;
+        }
+        if self.generic.as_ref().is_some_and(|panel| {
+            panel.read(cx).application_workload() == Some((&resource, &object))
+        }) {
+            if self.clear_pod(cx) {
+                cx.notify();
+            }
+            return;
+        }
+        let Some(access) = self.read_access() else {
+            return;
+        };
+        self.clear_pod(cx);
+        self.clear_deployment(cx);
+        self.clear_service(cx);
+        self.clear_generic(cx);
+        let runtime = self.runtime.handle().clone();
+        let panel = cx.new(|cx| {
+            GenericBrowser::for_application_workload(access, runtime, resource, object, window, cx)
+        });
+        self.install_generic(panel, window, cx);
+        cx.notify();
+    }
+
+    fn open_deployment(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(&self.view, BrowserView::Ready(Resources::Deployments(items))
+            if items.iter().any(|item| item.name == name))
+        {
+            return;
+        }
+        self.inspect_deployment(DeploymentTarget::Named(name.into()), window, cx);
+    }
+
+    fn inspect_deployment(
+        &mut self,
+        target: DeploymentTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pod_delete_locked(cx) {
+            return;
+        }
+        if self
+            .deployment
+            .as_ref()
+            .is_some_and(|deployment| deployment.panel.read(cx).target == target)
+        {
+            if self.clear_pod(cx) {
+                cx.notify();
+            }
+            return;
+        }
+        let Some(access) = self.read_access() else {
+            return;
+        };
+        self.clear_pod(cx);
+        self.clear_service(cx);
+        self.clear_deployment(cx);
+        self.clear_generic(cx);
+        let panel =
+            cx.new(|cx| DeploymentPanel::new(target, access, self.runtime.handle(), window, cx));
+        let pod_opened = cx.subscribe_in(&panel, window, |this, source, pod, window, cx| {
+            if matches!(
+                this.kind,
+                ResourceKind::Deployments | ResourceKind::Applications
+            ) && this
+                .deployment
+                .as_ref()
+                .is_some_and(|selected| selected.panel.entity_id() == source.entity_id())
+                && this.effective_namespace.as_deref() == Some(pod.namespace.as_str())
+            {
+                source.update(cx, |panel, _| panel.cancel_actions());
+                this.list_focus.focus(window, cx);
+                this.inspect_pod(
+                    PodTarget {
+                        name: pod.name.clone(),
+                        expected_uid: Some(pod.uid.clone()),
+                    },
+                    window,
+                    cx,
+                );
+            }
+        });
+        self.deployment = Some(SelectedDeployment {
+            panel,
+            _pod_opened: pod_opened,
+        });
+        cx.notify();
+    }
+
+    fn open_service(
+        &mut self,
+        clicked: &ServiceSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let BrowserView::Ready(Resources::Services(items)) = &self.view else {
+            return;
+        };
+        let Some(selected) = items.iter().find(|item| same_service(item, clicked)) else {
+            return;
+        };
+        if self.effective_namespace.as_deref() != Some(selected.namespace.as_str()) {
+            return;
+        }
+        self.inspect_service(selected.clone(), window, cx);
+    }
+
+    fn inspect_service(
+        &mut self,
+        selected: ServiceSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pod_delete_locked(cx) {
+            return;
+        }
+        if self
+            .service
+            .as_ref()
+            .is_some_and(|panel| same_service(&panel.read(cx).selection, &selected))
+        {
+            return;
+        }
+        let Some(access) = self.read_access() else {
+            return;
+        };
+        self.clear_pod(cx);
+        self.clear_deployment(cx);
+        self.clear_service(cx);
+        self.clear_generic(cx);
+        self.service = Some(
+            cx.new(|cx| ServicePanel::new(selected, access, self.runtime.handle(), window, cx)),
+        );
+        cx.notify();
+    }
+    fn install_generic(
+        &mut self,
+        generic: Entity<GenericBrowser>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self._generic_pod_opened =
+            Some(
+                cx.subscribe_in(&generic, window, |this, source, pod, window, cx| {
+                    if matches!(
+                        this.view,
+                        BrowserView::Generic | BrowserView::Applications(_)
+                    ) && this
+                        .generic
+                        .as_ref()
+                        .is_some_and(|active| active.entity_id() == source.entity_id())
+                        && this.effective_namespace.as_deref() == Some(pod.namespace.as_str())
+                        && let Some(uid) = &pod.uid
+                    {
+                        this.inspect_pod(
+                            PodTarget {
+                                name: pod.name.clone(),
+                                expected_uid: Some(uid.clone()),
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                }),
+            );
+        self.generic = Some(generic);
     }
 }
 
 impl Render for Browser {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if matches!(self.view, BrowserView::Generic)
+            && self.generic.is_none()
+            && let (Some(access), Some(namespace)) =
+                (self.read_access(), self.effective_namespace.clone())
+        {
+            let runtime = self.runtime.handle().clone();
+            let generic = cx.new(|cx| GenericBrowser::new(access, namespace, runtime, window, cx));
+            self.install_generic(generic, window, cx);
+        }
+        self.node_requests
+            .retain_current(self.context.as_deref(), &self.view);
         let theme = cx.theme();
         let no_context = self.context.is_none();
-        let can_reload =
-            self.kubeconfig.is_none() && !matches!(self.view, BrowserView::LoadingConfig);
+        let scope_locked = self.mutation_scope_locked(cx);
         let namespace = self.effective_namespace.as_deref().unwrap_or("—");
+        let scope_label = if self.kind == ResourceKind::Nodes {
+            "Cluster scope".to_owned()
+        } else if self.kind == ResourceKind::Events && self.event_scope == EventScope::AllNamespaces
+        {
+            "Events · All namespaces".to_owned()
+        } else {
+            format!("Namespace · {namespace}")
+        };
+        let deployment_name = self
+            .deployment
+            .as_ref()
+            .map(|selection| selection.panel.read(cx).target.name());
+        let closing_pod = self.pod.is_some();
+        let service = self.service.as_ref().map(|panel| &panel.read(cx).selection);
+        let closing_service = service.is_some();
+        let workload = self.generic.as_ref().and_then(|panel| {
+            let (_, object) = panel.read(cx).application_workload()?;
+            Some((panel, object.name.as_str()))
+        });
+        let closing_workload = workload.is_some();
+        let node_panel = self.node_actions.panel(self.config_task.is_some(), cx);
+        let closing_node = node_panel.as_ref().map(|_| self.node_actions.revision());
+        let requests_panel = self.node_requests.panel();
+        let closing_requests = requests_panel
+            .as_ref()
+            .map(|_| self.node_requests.revision());
+        let node_details = node_panel.or(requests_panel);
+        let details = if node_details.is_some() {
+            node_details
+        } else if let Some(pod) = &self.pod {
+            Some((
+                pod.read(cx).target.name.clone(),
+                pod.clone().into_any_element(),
+                if self.deployment.is_some() {
+                    "Back to deployment"
+                } else if closing_workload {
+                    "Back to workload"
+                } else {
+                    "Close pod details"
+                },
+            ))
+        } else if let Some(panel) = &self.service {
+            Some((
+                panel.read(cx).selection.name.clone(),
+                panel.clone().into_any_element(),
+                "Close Service details",
+            ))
+        } else if let Some((panel, name)) = workload {
+            Some((
+                name.to_owned(),
+                panel.clone().into_any_element(),
+                "Close workload details",
+            ))
+        } else {
+            self.deployment.as_ref().map(|selection| {
+                (
+                    selection.panel.read(cx).target.name().to_owned(),
+                    selection.panel.clone().into_any_element(),
+                    "Close deployment details",
+                )
+            })
+        };
+        let watch = match &self.view {
+            BrowserView::Ready(Resources::Pods(watch)) => Some(watch),
+            _ => None,
+        };
+        let selected_pod_missing = self.pod.as_ref().is_some_and(|pod| {
+            watch
+                .and_then(|watch| watch.snapshot())
+                .is_some_and(|rows| {
+                    let target = &pod.read(cx).target;
+                    rows.iter().all(|row| !target.matches_summary(row))
+                })
+        });
         let load_error = self.kind.error_title();
         let content = match &self.view {
             BrowserView::LoadingConfig => loading("Loading kubeconfig…"),
             BrowserView::NoContexts => Alert::info(
                 "no-contexts",
-                "Add a context to your kubeconfig, then reload.",
+                "Choose a kubeconfig with at least one context.",
             )
             .title("No contexts found")
             .into_any_element(),
@@ -373,19 +1362,46 @@ impl Render for Browser {
             )
             .into_any_element(),
             BrowserView::LoadingResources => loading(self.kind.loading_label()),
+            BrowserView::CredentialsRequired => self.credentials.view(cx),
+            BrowserView::Generic => self.generic.as_ref().map_or_else(
+                || {
+                    Alert::warning("discovery-access", "Refresh to prepare API discovery.")
+                        .into_any_element()
+                },
+                |generic| generic.clone().into_any_element(),
+            ),
+            BrowserView::Metrics(result) => {
+                let query = search_query(&self.search_input.read(cx).value());
+                metrics::content(self.metrics_kind, &query, result, &self.metrics_history, cx)
+            }
+            BrowserView::Applications(grouping) => {
+                let query = search_query(&self.search_input.read(cx).value());
+                applications::render(grouping, &query, cx)
+            }
+            BrowserView::Overview(overview) => cluster_overview::render(overview, cx),
             BrowserView::Ready(resources) => {
                 let query = search_query(&self.search_input.read(cx).value());
-                resources.render(&query, namespace, self.pod.as_ref(), cx)
+                resources.render(
+                    &query,
+                    namespace,
+                    self.pod.as_ref(),
+                    deployment_name,
+                    service,
+                    cx,
+                )
             }
-            BrowserView::PodsError(error) => Alert::error("browser-error", error.to_string())
-                .title(match error {
-                    PodListError::Unauthorized => "Authentication failed",
-                    PodListError::Forbidden => "Permission denied",
-                    PodListError::NotFound => "Resource unavailable",
-                    PodListError::Connection | PodListError::Timeout => "Connection failed",
-                    _ => load_error,
-                })
-                .into_any_element(),
+            BrowserView::Helm(view) => {
+                let query = search_query(&self.search_input.read(cx).value());
+                view.render(&query, self.resource_revision, cx)
+            }
+            BrowserView::Secrets(view) => {
+                let query = search_query(&self.search_input.read(cx).value());
+                view.render(&query)
+            }
+            BrowserView::Nodes(view) => {
+                let query = search_query(&self.search_input.read(cx).value());
+                view.render(&query, &self.node_actions, &self.node_requests, cx)
+            }
             BrowserView::ResourceError(error) => {
                 let mut detail = error.to_string();
                 if self.kind == ResourceKind::Namespaces
@@ -395,11 +1411,24 @@ impl Render for Browser {
                         " Enter a namespace above to browse its pods, deployments, services, or events.",
                     );
                 }
+                if self.kind == ResourceKind::Events
+                    && self.event_scope == EventScope::AllNamespaces
+                    && matches!(
+                        error,
+                        ResourceListError::Forbidden { .. }
+                            | ResourceListError::SnapshotTooLarge("events")
+                    )
+                {
+                    detail.push_str(" Choose Active namespace to request a namespaced list.");
+                }
                 Alert::error("browser-error", detail)
                     .title(match error {
                         ResourceListError::Unauthorized => "Authentication failed",
                         ResourceListError::Forbidden { .. } => "Permission denied",
                         ResourceListError::NotFound { .. } => "Resource unavailable",
+                        ResourceListError::SnapshotTooLarge("events") => {
+                            "Event list incomplete or too large"
+                        }
                         ResourceListError::Connection | ResourceListError::Timeout(_) => {
                             "Connection failed"
                         }
@@ -412,110 +1441,33 @@ impl Render for Browser {
                 .into_any_element(),
         };
 
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .bg(theme.tokens.background)
-            .text_color(theme.foreground)
-            .text_sm()
-            .child(
-                div()
-                    .flex()
-                    .items_end()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().mb_1().child("Context"))
-                            .child(
-                                Select::new(&self.contexts)
-                                    .w_full()
-                                    .placeholder("Choose context")
-                                    .accessibility_label("Kubernetes context")
-                                    .disabled(self.kubeconfig.is_none()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().mb_1().child("Namespace override"))
-                            .child(
-                                Input::new(&self.namespace_input)
-                                    .aria_label("Namespace override")
-                                    .disabled(no_context),
-                            ),
-                    )
-                    .child(
-                        Button::new("apply-namespace")
-                            .label("Apply")
-                            .disabled(no_context)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.apply_namespace(window, cx)),
-                            ),
-                    ),
-            )
-            .when(self.invalid_namespace, |view| {
-                view.child(
-                    Alert::warning("invalid-namespace", NAMESPACE_ERROR).title("Invalid namespace"),
-                )
+        let pod_inspector = self
+            .pod
+            .as_ref()
+            .filter(|_| {
+                closing_node.is_none()
+                    && closing_requests.is_none()
+                    && self.kind == ResourceKind::Pods
             })
-            .child(
-                TabBar::new("resource-tabs")
-                    .children(
-                        ResourceKind::ALL
-                            .map(|kind| Tab::new().label(kind.label()).disabled(no_context)),
-                    )
-                    .selected_index(self.kind as usize)
-                    .on_click(cx.listener(|this, index, window, cx| {
-                        let kind = ResourceKind::ALL[*index];
-                        if this.context.is_some() && this.kind != kind {
-                            this.set_kind(kind, window, cx);
-                            this.refresh(cx);
-                        }
-                    })),
-            )
-            .child(
+            .map(|pod| PodPanel::inspect_logs_button(pod.clone(), self.pod_delete_locked(cx)));
+        let show_pod_inspector = pod_inspector.is_some();
+        let side_by_side = show_pod_inspector && window.viewport_size().width >= px(1100.);
+        let results = div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .gap_3()
+            .when(!side_by_side, |region| region.flex_col())
+            .child(if matches!(self.view, BrowserView::Generic) {
+                div().flex_1().min_h_0().child(content).into_any_element()
+            } else {
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .child(format!("Namespace · {namespace}")),
-                    )
-                    .child(
-                        div().min_w_0().flex_1().child(
-                            Input::new(&self.search_input)
-                                .aria_label(format!("Search {} by name", self.kind.label()))
-                                .disabled(no_context),
-                        ),
-                    )
-                    .child(if can_reload {
-                        Button::new("reload-config")
-                            .label("Reload kubeconfig")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.load_config(window, cx)),
-                            )
-                    } else {
-                        Button::new("refresh-resources")
-                            .label("Refresh")
-                            .disabled(no_context)
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
-                    }),
-            )
-            .child(
-                div()
-                    .when(self.pod.is_none(), |list| list.flex_1())
-                    .when(self.pod.is_some(), |list| list.h(relative(0.22)))
+                    .when(details.is_none() || side_by_side, |list| list.flex_1())
+                    .when(details.is_some() && !side_by_side, |list| {
+                        list.h(relative(if show_pod_inspector { 0.32 } else { 0.22 }))
+                    })
+                    .min_w_0()
                     .min_h_0()
                     .relative()
                     .overflow_hidden()
@@ -525,55 +1477,338 @@ impl Render for Browser {
                             .size_full()
                             .overflow_scroll()
                             .track_scroll(&self.list_scroll)
-                            .when(matches!(self.view, BrowserView::Ready(_)), |list| {
-                                list.role(Role::Region)
-                                    .aria_label(format!("{} results", self.kind.label()))
-                                    .track_focus(&self.list_focus)
-                                    .border_1()
-                                    .border_color(transparent_black())
-                                    .focus(|style| style.border_color(theme.ring))
-                                    .on_key_down(cx.listener(Self::scroll_list))
-                            })
+                            .when(
+                                matches!(
+                                    self.view,
+                                    BrowserView::Ready(_)
+                                        | BrowserView::CredentialsRequired
+                                        | BrowserView::Metrics(Ok(_))
+                                        | BrowserView::Nodes(NodeView::Rows(_))
+                                        | BrowserView::Secrets(SecretView::Rows(_))
+                                        | BrowserView::Helm(HelmView::Rows(_))
+                                        | BrowserView::Applications(_)
+                                        | BrowserView::Overview(_)
+                                ),
+                                |list| {
+                                    list.role(Role::Region)
+                                        .aria_label(format!("{} results", self.kind.label()))
+                                        .track_focus(&self.list_focus)
+                                        .border_1()
+                                        .border_color(transparent_black())
+                                        .focus(|style| style.border_color(theme.ring))
+                                        .on_key_down(cx.listener(Self::scroll_list))
+                                },
+                            )
                             .child(content),
                     )
-                    .child(Scrollbar::new(&self.list_scroll)),
-            )
-            .when_some(self.pod.as_ref(), |view, pod| {
+                    .child(Scrollbar::new(&self.list_scroll))
+                    .into_any_element()
+            })
+            .when_some(details, |view, (name, panel, close_label)| {
                 view.child(
                     div()
-                        .flex_1()
+                        .min_w_0()
                         .min_h_0()
                         .flex()
                         .flex_col()
-                        .border_t_1()
+                        .gap_2()
+                        .when(side_by_side, |panel| {
+                            panel.w(relative(0.55)).flex_shrink_0().border_l_1().pl_3()
+                        })
+                        .when(!side_by_side, |panel| panel.flex_1().border_t_1().pt_2())
                         .border_color(theme.border)
-                        .pt_2()
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
+                                .flex_shrink_0()
+                                .when(show_pod_inspector, |header| {
+                                    header
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(theme.sidebar)
+                                        .border_1()
+                                        .border_color(theme.sidebar_border)
+                                })
                                 .child(
                                     div()
+                                        .flex_1()
                                         .min_w_0()
-                                        .truncate()
-                                        .font_semibold()
-                                        .child(pod.read(cx).name.clone()),
+                                        .when(show_pod_inspector, |title| {
+                                            title.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("Pod"),
+                                            )
+                                        })
+                                        .child(div().truncate().font_semibold().child(name))
+                                        .when(selected_pod_missing, |title| {
+                                            title.child(
+                                                div()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("Missing from latest pod snapshot"),
+                                            )
+                                        }),
                                 )
+                                .when_some(pod_inspector, |header, custom| header.child(custom))
                                 .child(
-                                    Button::new("close-pod")
-                                        .label("Close pod details")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.pod = None;
+                                    Button::new(if closing_node.is_some() {
+                                        "close-node-actions"
+                                    } else if closing_requests.is_some() {
+                                        "close-node-requests"
+                                    } else if closing_pod {
+                                        "close-pod"
+                                    } else if closing_service {
+                                        "close-service"
+                                    } else if closing_workload {
+                                        "close-application-workload"
+                                    } else {
+                                        "close-deployment"
+                                    })
+                                    .when(show_pod_inspector, |button| {
+                                        button
+                                            .icon(IconName::Close)
+                                            .accessibility_label(close_label)
+                                            .tooltip(close_label)
+                                    })
+                                    .when(!show_pod_inspector, |button| button.label(close_label))
+                                    .disabled(
+                                        (closing_node.is_some() && self.node_actions.locked())
+                                            || (closing_pod && self.pod_delete_locked(cx)),
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            if let Some(revision) = closing_node {
+                                                if this.node_actions.revision() != revision
+                                                    || this.node_actions.locked()
+                                                {
+                                                    return;
+                                                }
+                                                this.node_actions.clear();
+                                            } else if let Some(revision) = closing_requests {
+                                                if this.node_requests.revision() != revision {
+                                                    return;
+                                                }
+                                                this.node_requests.clear();
+                                            } else if closing_pod {
+                                                this.clear_pod(cx);
+                                            } else if closing_service {
+                                                this.clear_service(cx);
+                                            } else if closing_workload {
+                                                this.clear_generic(cx);
+                                            } else {
+                                                this.clear_deployment(cx);
+                                            }
+                                            this.list_focus.focus(window, cx);
                                             cx.notify();
-                                        })),
+                                        },
+                                    )),
                                 ),
                         )
-                        .child(pod.clone()),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(panel),
+                        ),
+                )
+            });
+
+        let workspace = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .gap_3()
+            .p_4()
+            .child(self.workspace_header(no_context, scope_locked, cx))
+            .when_some(self.config_update_prompt(cx), |view, notice| {
+                view.child(notice)
+            })
+            .when_some(self.preferences.notice(), |view, notice| view.child(notice))
+            .when_some(self.config_error, |view, message| {
+                view.child(
+                    Alert::warning("kubeconfig-change-error", message)
+                        .title("Could not load kubeconfig"),
                 )
             })
+            .when(self.invalid_namespace, |view| {
+                view.child(
+                    Alert::warning("invalid-namespace", NAMESPACE_ERROR).title("Invalid namespace"),
+                )
+            })
+            .when(self.kind == ResourceKind::Events, |view| {
+                view.child(
+                    div()
+                        .id("event-scope-control")
+                        .role(Role::Group)
+                        .aria_label("Events scope")
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .children(
+                            [EventScope::ActiveNamespace, EventScope::AllNamespaces].map(|scope| {
+                                Button::new(("events-scope", scope as usize))
+                                    .label(scope.label())
+                                    .selected(self.event_scope == scope)
+                                    .disabled(no_context || scope_locked)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_event_scope(scope, cx)
+                                    }))
+                            }),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(div().min_w_0().flex_1().truncate().child(scope_label))
+                    .when(
+                        !matches!(self.kind, ResourceKind::Generic | ResourceKind::Overview),
+                        |bar| {
+                            bar.child(
+                                div().min_w_0().flex_1().child(
+                                    Input::new(&self.search_input)
+                                        .aria_label(format!("Search {} by name", self.kind.label()))
+                                        .disabled(no_context),
+                                ),
+                            )
+                        },
+                    )
+                    .when_some(watch, |bar, watch| {
+                        bar.child(
+                            div()
+                                .id("pod-watch-status")
+                                .role(Role::Status)
+                                .child(watch.label())
+                                .when_some(watch.message(), |status, message| {
+                                    status
+                                        .aria_label(format!("{}. {message}", watch.label()))
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(message.clone()).build(window, cx)
+                                        })
+                                }),
+                        )
+                    })
+                    .when(
+                        !matches!(
+                            self.kind,
+                            ResourceKind::Generic
+                                | ResourceKind::Overview
+                                | ResourceKind::Secrets
+                                | ResourceKind::Helm
+                        ),
+                        |bar| bar.child(self.csv_export_button(cx)),
+                    )
+                    .child(
+                        Button::new("refresh-resources")
+                            .label(if watch.is_some() {
+                                "Restart watch"
+                            } else if self.kind == ResourceKind::Generic {
+                                "Refresh discovery"
+                            } else {
+                                "Refresh"
+                            })
+                            .disabled(no_context || scope_locked || self.node_actions.applying())
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                    ),
+            )
+            .when(
+                !matches!(self.kind, ResourceKind::Overview | ResourceKind::Helm),
+                |view| view.when_some(self.csv_export.notice(), |view, notice| view.child(notice)),
+            )
+            .when_some(self.events_refresh.notice(), |view, notice| {
+                view.child(notice)
+            })
+            .when(self.kind == ResourceKind::Metrics && !no_context, |view| {
+                view.child(metrics::selector(self.metrics_kind, namespace, cx))
+                    .when_some(self.metrics_history.render(cx), |view, history| {
+                        view.child(history)
+                    })
+            })
+            .child(results);
+
+        div()
+            .key_context(BROWSER_CONTEXT)
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
+                this.open_command_palette(window, cx);
+            }))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme.tokens.background)
+            .text_color(theme.foreground)
+            .text_sm()
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.navigation(no_context, scope_locked, window, cx))
+                    .child(workspace),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(theme.sidebar_border)
+                    .bg(theme.sidebar)
+                    .text_color(theme.muted_foreground)
+                    .text_xs()
+                    .child(self.config_source(cx)),
+            )
+            .child(DialogLayer)
     }
+}
+
+fn scroll_table<T: 'static>(
+    scroll: &ScrollHandle,
+    focus: &FocusHandle,
+    event: &KeyDownEvent,
+    window: &mut Window,
+    cx: &mut Context<T>,
+) {
+    if !focus.is_focused(window) || event.keystroke.modifiers != Modifiers::default() {
+        return;
+    }
+    let max = scroll.max_offset();
+    let page = scroll.bounds().size.height;
+    let mut offset = scroll.offset();
+    match event.keystroke.key.as_str() {
+        "up" => offset.y += px(32.),
+        "down" => offset.y -= px(32.),
+        "left" => offset.x += px(32.),
+        "right" => offset.x -= px(32.),
+        "pageup" => offset.y += page,
+        "pagedown" => offset.y -= page,
+        "home" => offset.y = px(0.),
+        "end" => offset.y = -max.y,
+        _ => return,
+    }
+    scroll.set_offset(point(
+        offset.x.clamp(-max.x, px(0.)),
+        offset.y.clamp(-max.y, px(0.)),
+    ));
+    cx.stop_propagation();
+    cx.notify();
+}
+
+fn current_search_change(active: EntityId, source: EntityId, event: &InputEvent) -> bool {
+    active == source && matches!(event, InputEvent::Change)
 }
 
 fn namespace_override(value: &str) -> Result<Option<&str>, ()> {
@@ -608,12 +1843,53 @@ fn run_on_tokio<T: Send + 'static>(
     response
 }
 
+async fn list_session(kind: ResourceKind, session: KubeSession) -> BrowserView {
+    match kind {
+        ResourceKind::Pods => unreachable!("pods are watched"),
+        ResourceKind::Metrics => unreachable!("metrics use ReadAccess"),
+        ResourceKind::Overview => {
+            return session
+                .load_overview()
+                .await
+                .map_or_else(BrowserView::ResourceError, BrowserView::Overview);
+        }
+        ResourceKind::Deployments => session
+            .list_deployments()
+            .await
+            .map(Resources::Deployments)
+            .map_err(BrowserView::ResourceError),
+        ResourceKind::Services => session
+            .list_services()
+            .await
+            .map(Resources::Services)
+            .map_err(BrowserView::ResourceError),
+        ResourceKind::Applications => {
+            return applications::from_result(session.list_application_groups().await);
+        }
+        ResourceKind::Namespaces => session
+            .list_namespaces()
+            .await
+            .map(Resources::Namespaces)
+            .map_err(BrowserView::ResourceError),
+        ResourceKind::Nodes => return BrowserView::Nodes(session.list_nodes().await.into()),
+        ResourceKind::Events => unreachable!("events use scoped refresh"),
+        ResourceKind::Generic => return BrowserView::Generic,
+        ResourceKind::Secrets => {
+            return BrowserView::Secrets(session.list_secret_metadata().await.into());
+        }
+        ResourceKind::Helm => {
+            return BrowserView::Helm(session.list_helm_revisions().await.into());
+        }
+    }
+    .map(BrowserView::Ready)
+    .unwrap_or_else(|error| error)
+}
+
 fn config_problem(error: KubeconfigInputError) -> BrowserView {
     match error {
-        KubeconfigInputError::CredentialCommandRequiresApproval { .. } => BrowserView::Problem(
-            "Credential command requires approval",
-            "Choose a context that can authenticate without a credential command.",
-        ),
+        KubeconfigInputError::CredentialCommandRequiresApproval { .. } => {
+            BrowserView::CredentialsRequired
+        }
         _ => BrowserView::Problem(
             "Could not use this context",
             "Check the cluster and credentials in your kubeconfig, or choose another context.",
@@ -634,8 +1910,214 @@ fn loading(label: &'static str) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{namespace_override, run_on_tokio};
+    use super::{
+        ConfigLoadError, ContextWorkspaces, EventScope, KubeconfigInputError, LoadedKubeconfig,
+        ResourceKind, Resources, WorkspaceChoice, current_search_change, namespace_override,
+        run_on_tokio,
+    };
+    use std::fs;
     use tokio::{runtime::Handle, sync::oneshot};
+
+    #[test]
+    fn explicit_source_stages_only_files_with_contexts_and_keeps_exec_blocked() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("team config");
+        fs::write(
+            &path,
+            r#"
+apiVersion: v1
+kind: Config
+current-context: team
+clusters:
+  - name: cluster
+    cluster:
+      server: https://example.invalid
+contexts:
+  - name: team
+    context:
+      cluster: cluster
+      user: fixture
+users:
+  - name: fixture
+    user:
+      exec:
+        command: fixture-helper
+        apiVersion: client.authentication.k8s.io/v1
+        interactiveMode: Never
+"#,
+        )
+        .unwrap();
+        let Ok((mut loaded, contexts)) = LoadedKubeconfig::load(Some(path.clone())) else {
+            panic!("valid fixture kubeconfig should load");
+        };
+        assert_eq!(loaded.path.as_ref(), Some(&path));
+        assert_eq!(contexts, ["team"]);
+        assert!(matches!(
+            loaded.config.select(None, None),
+            Err(KubeconfigInputError::CredentialCommandRequiresApproval { .. })
+        ));
+
+        loaded.hotbar.pin("team");
+        let other = fixture.path().join("other config");
+        fs::copy(&path, &other).unwrap();
+        let Ok((replacement, names)) = LoadedKubeconfig::load(Some(other)) else {
+            panic!("replacement fixture kubeconfig should load");
+        };
+        assert_eq!(names, ["team"]);
+        assert!(loaded.hotbar.contains("team"));
+        assert!(!replacement.hotbar.contains("team"));
+
+        let invalid = fixture.path().join("invalid");
+        fs::write(&invalid, "contexts: [").unwrap();
+        assert!(matches!(
+            LoadedKubeconfig::load(Some(invalid)),
+            Err(ConfigLoadError::Unreadable)
+        ));
+        let empty = fixture.path().join("empty");
+        fs::write(
+            &empty,
+            "apiVersion: v1\nkind: Config\ncontexts:\n- name: unusable\n  context: null\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            LoadedKubeconfig::load(Some(empty)),
+            Err(ConfigLoadError::NoContexts)
+        ));
+    }
+
+    #[test]
+    fn reloading_keeps_only_a_surviving_active_workspace() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("reload.yaml");
+        let write_config = |current: &str, names: &[&str]| {
+            let mut config = format!(
+                "apiVersion: v1\nkind: Config\ncurrent-context: {current}\nclusters:\n- name: fixture\n  cluster: {{server: 'https://fixture.invalid'}}\ncontexts:\n"
+            );
+            for name in names {
+                config.push_str(&format!(
+                    "- name: {name}\n  context: {{cluster: fixture, namespace: from-kubeconfig}}\n"
+                ));
+            }
+            fs::write(&path, config).unwrap();
+        };
+        let previous = || {
+            Some((
+                "team",
+                WorkspaceChoice {
+                    kind: ResourceKind::Deployments,
+                    namespace_override: Some("override".into()),
+                    search_text: "  API-worker  ".into(),
+                },
+            ))
+        };
+        write_config("team", &["team", "other"]);
+        let (active, _) = LoadedKubeconfig::load(Some(path.clone())).ok().unwrap();
+        fs::write(&path, "contexts: [").unwrap();
+        assert!(matches!(
+            LoadedKubeconfig::load(active.path.clone()),
+            Err(ConfigLoadError::Unreadable)
+        ));
+        assert_eq!(active.config.current_context(), Some("team"));
+        assert_eq!(
+            active
+                .config
+                .select(Some("team"), None)
+                .unwrap()
+                .default_namespace,
+            "from-kubeconfig"
+        );
+
+        write_config("other", &["other", "team"]);
+        let (loaded, names) = LoadedKubeconfig::load(active.path.clone()).ok().unwrap();
+        let (selected, choice) = loaded.workspace_after_load(&names, previous());
+        assert_eq!(names[selected.unwrap()], "team");
+        assert!(choice.kind == ResourceKind::Deployments);
+        assert_eq!(choice.namespace_override.as_deref(), Some("override"));
+        assert_eq!(choice.search_text, "  API-worker  ");
+        let (selected, _) = loaded.workspace_after_load(&names, None);
+        assert_eq!(names[selected.unwrap()], "other");
+
+        for default_context in ["other", "missing"] {
+            write_config(default_context, &["other"]);
+            let (loaded, names) = LoadedKubeconfig::load(active.path.clone()).ok().unwrap();
+            let (selected, choice) = loaded.workspace_after_load(&names, previous());
+            assert_eq!(
+                selected.map(|index| names[index].as_str()),
+                (default_context == "other").then_some("other")
+            );
+            assert!(choice.kind == ResourceKind::Overview);
+            assert!(choice.namespace_override.is_none());
+            assert!(choice.search_text.is_empty());
+        }
+    }
+
+    #[test]
+    fn restores_independent_context_choices_until_the_source_changes() {
+        let mut workspaces = ContextWorkspaces::default();
+        let initial = workspaces.switch(None, Some("primary"));
+        assert!(initial.kind == ResourceKind::Overview);
+        assert!(initial.namespace_override.is_none());
+        assert!(initial.search_text.is_empty());
+
+        let deployments = WorkspaceChoice {
+            kind: ResourceKind::Deployments,
+            namespace_override: Some("workloads".into()),
+            search_text: "  API-worker  ".into(),
+        };
+        let initial = workspaces.switch(Some(("primary".into(), deployments)), Some("secondary"));
+        assert!(initial.kind == ResourceKind::Overview);
+        assert!(initial.namespace_override.is_none());
+        assert!(initial.search_text.is_empty());
+
+        let events = WorkspaceChoice {
+            kind: ResourceKind::Events,
+            namespace_override: Some("operations".into()),
+            search_text: "rollout".into(),
+        };
+        let restored = workspaces.switch(Some(("secondary".into(), events)), Some("primary"));
+        assert!(restored.kind == ResourceKind::Deployments);
+        assert_eq!(restored.namespace_override.as_deref(), Some("workloads"));
+        assert_eq!(restored.search_text, "  API-worker  ");
+
+        let using_default = WorkspaceChoice {
+            namespace_override: None,
+            search_text: "".into(),
+            ..restored
+        };
+        let restored =
+            workspaces.switch(Some(("primary".into(), using_default)), Some("secondary"));
+        assert!(restored.kind == ResourceKind::Events);
+        assert_eq!(restored.namespace_override.as_deref(), Some("operations"));
+        assert_eq!(restored.search_text, "rollout");
+
+        let restored = workspaces.switch(Some(("secondary".into(), restored)), Some("primary"));
+        assert!(restored.kind == ResourceKind::Deployments);
+        assert!(restored.namespace_override.is_none());
+        assert!(restored.search_text.is_empty());
+
+        workspaces = ContextWorkspaces::default();
+        for context in ["primary", "secondary"] {
+            let fresh = workspaces.switch(None, Some(context));
+            assert!(fresh.kind == ResourceKind::Overview);
+            assert!(fresh.namespace_override.is_none());
+            assert!(fresh.search_text.is_empty());
+        }
+    }
+
+    #[test]
+    fn ignores_search_events_from_the_departing_input() {
+        use gpui_kit::{EntityId, component::input::InputEvent};
+
+        let departed = EntityId::from(1);
+        let current = EntityId::from(2);
+        assert!(!current_search_change(
+            current,
+            departed,
+            &InputEvent::Change
+        ));
+        assert!(!current_search_change(current, current, &InputEvent::Blur));
+        assert!(current_search_change(current, current, &InputEvent::Change));
+    }
 
     #[test]
     fn namespace_override_accepts_only_namespace_names_or_reset() {
@@ -655,20 +2137,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_request_cancels_in_flight_work() {
+    async fn replacing_the_events_scope_cancels_the_departing_request() {
+        let default_scope = EventScope::default();
+        assert!(matches!(default_scope, EventScope::ActiveNamespace));
         let (started, wait_for_start) = oneshot::channel();
         let (mut work_held, released) = oneshot::channel::<()>();
         let old = run_on_tokio(&Handle::current(), async move {
             let _ = started.send(());
             let _ = released.await;
-            "old pods"
+            Resources::Events(default_scope, Vec::new())
         });
         wait_for_start.await.unwrap();
         drop(old);
         tokio::time::timeout(std::time::Duration::from_secs(1), work_held.closed())
             .await
             .expect("old request should be canceled");
-        let new = run_on_tokio(&Handle::current(), async { "new pods" });
-        assert_eq!(new.await.unwrap(), "new pods");
+        let new = run_on_tokio(&Handle::current(), async {
+            Resources::Events(EventScope::AllNamespaces, Vec::new())
+        });
+        assert!(matches!(
+            new.await.unwrap(),
+            Resources::Events(EventScope::AllNamespaces, _)
+        ));
     }
 }

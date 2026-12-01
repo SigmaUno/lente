@@ -1,0 +1,63 @@
+pkgname=lente
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Native Kubernetes workbench for Omarchy'
+arch=('x86_64')
+url='https://github.com/SigmaUno/lente'
+license=('MIT' 'Apache-2.0' 'ISC' '0BSD' 'BSD-2-Clause' 'BSD-3-Clause' 'CC0-1.0'
+         'LGPL-2.1-or-later' 'MIT-CMU' 'MPL-2.0' 'Unicode-3.0' 'Zlib' 'bzip2-1.0.6')
+depends=('fontconfig' 'freetype2' 'glibc' 'hicolor-icon-theme' 'libgcc' 'libglvnd'
+         'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'vulkan-icd-loader' 'wayland')
+makedepends=('pkgconf' 'python' 'rustup')
+checkdepends=('desktop-file-utils')
+optdepends=('vulkan-driver: hardware Vulkan rendering'
+            'xdg-desktop-portal: native file picker'
+            'xdg-desktop-portal-gtk: FileChooser backend for Hyprland')
+options=('!debug' '!lto')
+_app_id=io.github.sigmauno.Lente
+source=("$pkgname-$pkgver.tar.gz" "$_app_id.desktop" "$_app_id.svg"
+        'collect-licenses.py' 'LICENSE-INVENTORY.md'
+        'accesskit-AUTHORS' 'accesskit-LICENSE-APACHE' 'accesskit-LICENSE-MIT'
+        'accesskit-LICENSE.chromium' 'kube-rs-LICENSE'
+        'lyon-LICENSE-MIT' 'lyon-LICENSE-APACHE' 'harfrust-LICENSE'
+        'harfrust-HARFBUZZ-COPYING' 'harfrust-HARFBUZZ-MACHINE-NOTICES'
+        'harfrust-MS-USE-COPYING' 'harfrust-UNICODE-LICENSE'
+        'gpui-kit-LICENSE-APACHE' 'gpui-kit-SHADCN-LICENSE' 'gpui-kit-FEATHER-LICENSE'
+        'gpui-kit-MACOS-CLASSIC-LICENSE'
+        'gpu-descriptor-COPYING' 'gpu-descriptor-LICENSE-MIT' 'gpu-descriptor-LICENSE-APACHE'
+        'profiling-LICENSE-MIT' 'profiling-LICENSE-APACHE' 'xim-LICENSE'
+        'taffy-LICENSE' 'svg-fmt-LICENSE' 'pathfinder-LICENSE-MIT' 'pathfinder-LICENSE-APACHE'
+        'spirv-LICENSE' 'spirv-SPIRV-HEADERS-NOTICES'
+        'zune-inflate-LICENSE-ZLIB' 'zune-inflate-LIBDEFLATE-COPYING')
+# stage.sh writes the checksums for the local source snapshot.
+sha256sums=()
+
+prepare() {
+    cd "$srcdir/$pkgname-$pkgver"
+    cargo fetch --locked --target host-tuple
+}
+
+build() {
+    cd "$srcdir/$pkgname-$pkgver"
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+    cargo build --frozen --release -p lente --bin lente
+}
+
+check() {
+    cd "$srcdir/$pkgname-$pkgver"
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+    cargo test --frozen --release -p lente --bin lente
+    desktop-file-validate "$srcdir/$_app_id.desktop"
+}
+
+package() {
+    cd "$srcdir/$pkgname-$pkgver"
+    install -Dm755 "${CARGO_TARGET_DIR:-target}/release/lente" "$pkgdir/usr/bin/lente"
+    install -Dm644 "$srcdir/$_app_id.desktop" "$pkgdir/usr/share/applications/$_app_id.desktop"
+    install -Dm644 "$srcdir/$_app_id.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/$_app_id.svg"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 THIRD-PARTY-NOTICES.md "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY-NOTICES.md"
+
+    install -Dm644 "$srcdir/LICENSE-INVENTORY.md" "$pkgdir/usr/share/licenses/$pkgname/LICENSE-INVENTORY.md"
+    python "$srcdir/collect-licenses.py" "$pkgdir/usr/share/licenses/$pkgname" "$srcdir"
+}

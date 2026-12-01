@@ -1,28 +1,35 @@
 use std::time::Duration;
 
 use http_body_util::{BodyExt, LengthLimitError, Limited};
-use k8s_openapi::api::core::v1::{Pod, PodStatus};
+use k8s_openapi::{
+    api::core::v1::{Pod, PodStatus},
+    apimachinery::pkg::apis::meta::v1::OwnerReference,
+};
 use kube::{
     Client, Config,
     api::{ListParams, ObjectList, Request, Resource},
 };
 use thiserror::Error;
 
-use crate::kubeconfig::has_credential_command;
+use crate::{
+    kubeconfig::{ExecTrustError, credential_refresh_error, has_credential_command},
+    resources::{dns_subdomain, valid_resource_uid, validate_namespace},
+};
 
-const MAX_PODS: u32 = 500;
+pub(crate) const MAX_PODS: u32 = 500;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PodSummary {
     pub name: String,
+    pub uid: Option<String>,
     pub namespace: String,
     pub status: String,
     pub restarts: u32,
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error, Clone, Copy)]
 pub enum PodListError {
     #[error("Enter a valid Kubernetes namespace name.")]
     InvalidNamespace,
@@ -36,6 +43,8 @@ pub enum PodListError {
     ClientSetup,
     #[error("Could not load the configured Kubernetes credentials. Check the selected context.")]
     Credentials,
+    #[error("Could not refresh Kubernetes credentials. {0}")]
+    CredentialRefresh(ExecTrustError),
     #[error("The pod list request timed out. Check cluster connectivity and retry.")]
     Timeout,
     #[error("Could not reach the Kubernetes API. Check cluster connectivity and TLS settings.")]
@@ -62,30 +71,31 @@ pub enum PodListError {
     SnapshotTooLarge,
 }
 
-pub async fn list_pods(mut config: Config) -> Result<Vec<PodSummary>, PodListError> {
-    let namespace = config.default_namespace.clone();
-    if namespace.is_empty()
-        || namespace.len() > 63
-        || namespace.starts_with('-')
-        || namespace.ends_with('-')
-        || !namespace
-            .bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-    {
-        return Err(PodListError::InvalidNamespace);
-    }
+pub async fn list_pods(config: Config) -> Result<Vec<PodSummary>, PodListError> {
+    list_with_client(&pod_client(config)?).await
+}
+
+pub(crate) fn pod_client(mut config: Config) -> Result<Client, PodListError> {
+    validate_namespace(&config.default_namespace).map_err(|_| PodListError::InvalidNamespace)?;
     if has_credential_command(&config.auth_info) {
         return Err(PodListError::CredentialCommandRequiresApproval);
     }
     config.default_retry = false;
-    let client = Client::try_from(config).map_err(|err| match err {
+    Client::try_from(config).map_err(|err| match err {
         kube::Error::Auth(_) => PodListError::Credentials,
         kube::Error::ProxyProtocolUnsupported { .. }
         | kube::Error::ProxyProtocolDisabled { .. } => PodListError::UnsupportedProxy,
         _ => PodListError::ClientSetup,
-    })?;
+    })
+}
 
-    let request = Request::new(Pod::url_path(&(), Some(&namespace)))
+pub(crate) async fn list_with_client(client: &Client) -> Result<Vec<PodSummary>, PodListError> {
+    summaries(fetch_snapshot(client).await?, client.default_namespace())
+}
+
+pub(crate) async fn fetch_snapshot(client: &Client) -> Result<ObjectList<Pod>, PodListError> {
+    let namespace = client.default_namespace();
+    let request = Request::new(Pod::url_path(&(), Some(namespace)))
         .list(&ListParams::default().limit(MAX_PODS))
         .map_err(|_| PodListError::InvalidNamespace)?;
 
@@ -95,7 +105,8 @@ pub async fn list_pods(mut config: Config) -> Result<Vec<PodSummary>, PodListErr
             .await
             .map_err(|err| match err {
                 kube::Error::Auth(_) => PodListError::Credentials,
-                _ => PodListError::Connection,
+                err => credential_refresh_error(&err)
+                    .map_or(PodListError::Connection, PodListError::CredentialRefresh),
             })?;
         let status = response.status();
         if !status.is_success() {
@@ -122,10 +133,10 @@ pub async fn list_pods(mut config: Config) -> Result<Vec<PodSummary>, PodListErr
     .await
     .map_err(|_| PodListError::Timeout)??;
 
-    decode_snapshot(&bytes, &namespace)
+    decode_snapshot(&bytes)
 }
 
-fn decode_snapshot(bytes: &[u8], namespace: &str) -> Result<Vec<PodSummary>, PodListError> {
+fn decode_snapshot(bytes: &[u8]) -> Result<ObjectList<Pod>, PodListError> {
     let list: ObjectList<Pod> =
         serde_json::from_slice(bytes).map_err(|_| PodListError::InvalidResponse)?;
     // simplify: one page per snapshot. Use bounded continuation requests if larger namespaces are needed.
@@ -133,46 +144,81 @@ fn decode_snapshot(bytes: &[u8], namespace: &str) -> Result<Vec<PodSummary>, Pod
         || list
             .metadata
             .continue_
+            .as_ref()
             .is_some_and(|token| !token.is_empty())
     {
         return Err(PodListError::SnapshotTooLarge);
     }
+    Ok(list)
+}
+
+fn summaries(list: ObjectList<Pod>, namespace: &str) -> Result<Vec<PodSummary>, PodListError> {
     let mut pods = list
         .items
         .into_iter()
-        .map(|pod| {
-            if pod
-                .metadata
-                .namespace
-                .as_deref()
-                .is_some_and(|declared| declared != namespace)
-            {
-                return Err(PodListError::InvalidResponse);
-            }
-            let name = pod
-                .metadata
-                .name
-                .filter(|name| !name.is_empty())
-                .ok_or(PodListError::InvalidResponse)?;
-            let status = pod.status.unwrap_or_default();
-            let restarts = status
-                .init_container_statuses
-                .iter()
-                .flatten()
-                .chain(status.container_statuses.iter().flatten())
-                .chain(status.ephemeral_container_statuses.iter().flatten())
-                .map(|container| u32::try_from(container.restart_count).unwrap_or_default())
-                .fold(0, u32::saturating_add);
-            Ok(PodSummary {
-                name,
-                namespace: namespace.into(),
-                status: pod_status(&status).into(),
-                restarts,
-            })
-        })
+        .map(|pod| summarize_pod(pod, namespace))
         .collect::<Result<Vec<_>, _>>()?;
     pods.sort_unstable_by(|left, right| left.name.cmp(&right.name));
     Ok(pods)
+}
+
+pub(crate) fn summarize_pod(pod: Pod, namespace: &str) -> Result<PodSummary, PodListError> {
+    if pod
+        .metadata
+        .namespace
+        .as_deref()
+        .is_some_and(|declared| declared != namespace)
+    {
+        return Err(PodListError::InvalidResponse);
+    }
+    let name = pod
+        .metadata
+        .name
+        .filter(|name| !name.is_empty())
+        .ok_or(PodListError::InvalidResponse)?;
+    let status = pod.status.unwrap_or_default();
+    let restarts = status
+        .init_container_statuses
+        .iter()
+        .flatten()
+        .chain(status.container_statuses.iter().flatten())
+        .chain(status.ephemeral_container_statuses.iter().flatten())
+        .map(|container| u32::try_from(container.restart_count).unwrap_or_default())
+        .fold(0, u32::saturating_add);
+    Ok(PodSummary {
+        name,
+        uid: pod.metadata.uid.filter(|uid| !uid.is_empty()),
+        namespace: namespace.into(),
+        status: pod_status(&status).into(),
+        restarts,
+    })
+}
+
+pub(crate) fn pod_controller(
+    references: Option<&[OwnerReference]>,
+) -> Result<Option<(&'static str, &'static str, &OwnerReference)>, ()> {
+    let mut controllers = references
+        .unwrap_or_default()
+        .iter()
+        .filter(|reference| reference.controller == Some(true));
+    let Some(controller) = controllers.next() else {
+        return Ok(None);
+    };
+    if controllers.next().is_some()
+        || !dns_subdomain(&controller.name)
+        || !valid_resource_uid(&controller.uid)
+    {
+        return Err(());
+    }
+    let (api_version, kind) = match (controller.api_version.as_str(), controller.kind.as_str()) {
+        ("apps/v1", "ReplicaSet") => ("apps/v1", "ReplicaSet"),
+        ("apps/v1", "DaemonSet") => ("apps/v1", "DaemonSet"),
+        ("apps/v1", "StatefulSet") => ("apps/v1", "StatefulSet"),
+        ("batch/v1", "Job") => ("batch/v1", "Job"),
+        ("v1", "ReplicationController") => ("v1", "ReplicationController"),
+        _ => return Err(()),
+    };
+    Ok(Some((api_version, kind, controller)))
 }
 
 pub(crate) fn pod_status(status: &PodStatus) -> &str {
@@ -209,11 +255,15 @@ pub(crate) fn pod_status(status: &PodStatus) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{PodListError, decode_snapshot};
+    use super::{PodListError, PodSummary, decode_snapshot, summaries};
+
+    fn decode_summaries(bytes: &[u8], namespace: &str) -> Result<Vec<PodSummary>, PodListError> {
+        summaries(decode_snapshot(bytes)?, namespace)
+    }
 
     #[test]
     fn reports_pod_and_container_reasons_before_phase() {
-        let result = decode_snapshot(
+        let result = decode_summaries(
             br#"{"items":[
             {"metadata":{"name":"crashing"},"status":{"phase":"Running","containerStatuses":[
                 {"name":"starting","image":"app","imageID":"","ready":false,"restartCount":0,
@@ -247,7 +297,7 @@ mod tests {
     #[test]
     fn rejects_pods_outside_the_requested_namespace() {
         assert!(matches!(
-            decode_snapshot(
+            decode_summaries(
                 br#"{"items":[
                 {"metadata":{"name":"in-scope","namespace":"test-namespace"}},
                 {"metadata":{"name":"out-of-scope","namespace":"other"}}

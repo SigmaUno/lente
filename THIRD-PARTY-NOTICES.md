@@ -1,6 +1,6 @@
 # Third-party notices
 
-Lente currently has no vendored code, third-party assets, or imported test fixtures.
+Lente currently has no vendored source code, directly imported third-party assets, or imported test fixtures. The Linux desktop binary embeds dependency-provided assets, including the Lucide and Feather icon catalog from GPUI Kit. The Arch license inventory (`packaging/arch/LICENSE-INVENTORY.md` in the checkout and `LICENSE-INVENTORY.md` in the installed notices directory) records source notices and remaining questions for that build.
 
 | Reference | Provenance | License |
 | --- | --- | --- |
