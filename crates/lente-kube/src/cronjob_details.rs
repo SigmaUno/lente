@@ -401,7 +401,7 @@ mod tests {
             ),
             (
                 StatusCode::OK,
-                json!({"continue": "next"}),
+                json!({"remainingItemCount": 1}),
                 json!([]),
                 Err(CronJobJobsError::Incomplete),
             ),

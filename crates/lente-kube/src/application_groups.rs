@@ -396,7 +396,7 @@ mod tests {
         let local = row("web", "team", Some("stateful-uid"), labels.clone());
         let foreign = row("web", "other", Some("foreign-uid"), labels.clone());
         let mut incomplete = stateful_sets(vec![local]);
-        incomplete.1["metadata"] = json!({"continue":"more"});
+        incomplete.1["metadata"] = json!({"remainingItemCount":1});
         for daemon_response in [
             (StatusCode::FORBIDDEN, json!({"message":"private"})),
             daemon_sets(vec![foreign]),
@@ -596,7 +596,7 @@ mod tests {
         }
 
         let mut partial = services(vec![row("web", "team", Some("svc-web"), labels)]);
-        partial.1["metadata"] = json!({"continue":"more"});
+        partial.1["metadata"] = json!({"remainingItemCount":1});
         let client = fixture("team", deployments(vec![]), partial);
         let grouping = group(&client).await.unwrap();
         assert!(grouping.groups.is_empty());

@@ -122,11 +122,7 @@ async fn lists_pods_in_the_selected_namespace_and_reports_safe_errors() {
         assert!(!err.to_string().contains("synthetic-secret"));
     }
     assert!(matches!(
-        snapshot(
-            200,
-            r#"{"items":[],"metadata":{"continue":"opaque-token"}}"#
-        )
-        .await,
+        snapshot(200, r#"{"items":[],"metadata":{"remainingItemCount":1}}"#).await,
         Err(PodListError::SnapshotTooLarge)
     ));
 }

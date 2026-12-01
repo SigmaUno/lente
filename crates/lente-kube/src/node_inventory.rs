@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use http::StatusCode;
 use k8s_openapi::{api::core::v1::Node, serde::Deserialize};
 use kube::{
@@ -6,8 +8,12 @@ use kube::{
 };
 use thiserror::Error;
 
-use crate::resources::{
-    MAX_ITEMS, ResourceListError, client, dns_subdomain, request_json_with_status,
+use crate::{
+    resources::{
+        MAX_ITEMS, MAX_PAGES, MAX_RESPONSE_BYTES, MAX_TOTAL_ITEMS, ResourceListError, client,
+        dns_subdomain, request_body_with_limit, validate_continue_token,
+    },
+    watch_stream::checked_version,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,7 +42,7 @@ pub struct NodeSummary {
 pub enum NodeInventoryError {
     #[error("The selected credentials need permission to list nodes at cluster scope.")]
     Forbidden,
-    #[error("The Node inventory exceeds the browser's single-page limit.")]
+    #[error("The Node inventory exceeds the browser's snapshot limit.")]
     IncompleteSnapshot,
     #[error("The Kubernetes API returned an invalid or out-of-scope Node list.")]
     InvalidResponse,
@@ -57,40 +63,90 @@ pub async fn list_nodes(config: Config) -> Result<Vec<NodeSummary>, NodeInventor
 }
 
 pub(crate) async fn list(client: &Client) -> Result<Vec<NodeSummary>, NodeInventoryError> {
-    let request = Request::new(Node::url_path(&(), None))
-        .list(&ListParams::default().limit(MAX_ITEMS))
-        .map_err(|_| NodeInventoryError::ClientSetup)?;
-    let (status, snapshot): (_, ObjectList<NodeEntry>) =
-        request_json_with_status(client, request, "nodes")
-            .await
-            .map_err(safe_error)?;
-    if snapshot.types.api_version != "v1" || snapshot.types.kind != "NodeList" {
-        return Err(NodeInventoryError::InvalidResponse);
-    }
-    // simplify: Require one complete page; use bounded pagination for larger inventories.
-    if status != StatusCode::OK
-        || snapshot.items.len() > MAX_ITEMS as usize
-        || snapshot
-            .metadata
-            .remaining_item_count
-            .is_some_and(|count| count != 0)
-        || snapshot
+    let mut params = ListParams::default().limit(MAX_ITEMS);
+    let mut resource_version: Option<Option<String>> = None;
+    let mut tokens = HashSet::new();
+    let mut remaining_bytes = MAX_RESPONSE_BYTES;
+    let mut entries = Vec::new();
+
+    for _ in 0..MAX_PAGES {
+        let request = Request::new(Node::url_path(&(), None))
+            .list(&params)
+            .map_err(|_| NodeInventoryError::ClientSetup)?;
+        let (status, bytes) =
+            request_body_with_limit(client, request, "nodes", None, remaining_bytes)
+                .await
+                .map_err(|error| match error {
+                    ResourceListError::Api { status: 410, .. } => {
+                        NodeInventoryError::IncompleteSnapshot
+                    }
+                    error => safe_error(error),
+                })?;
+        remaining_bytes -= bytes.as_ref().len();
+        let snapshot: ObjectList<NodeEntry> = serde_json::from_slice(bytes.as_ref())
+            .map_err(|_| NodeInventoryError::InvalidResponse)?;
+        if snapshot.types.api_version != "v1" || snapshot.types.kind != "NodeList" {
+            return Err(NodeInventoryError::InvalidResponse);
+        }
+
+        let token = snapshot
             .metadata
             .continue_
-            .is_some_and(|token| !token.is_empty())
-    {
-        return Err(NodeInventoryError::IncompleteSnapshot);
+            .filter(|token| !token.is_empty());
+        let remaining = usize::try_from(snapshot.metadata.remaining_item_count.unwrap_or(0))
+            .map_err(|_| NodeInventoryError::InvalidResponse)?;
+        let loaded = entries.len() + snapshot.items.len();
+        if status != StatusCode::OK
+            || snapshot.items.len() > MAX_ITEMS as usize
+            || loaded > MAX_TOTAL_ITEMS
+            || remaining > MAX_TOTAL_ITEMS - loaded
+            || (remaining > 0 && token.is_none())
+        {
+            return Err(NodeInventoryError::IncompleteSnapshot);
+        }
+
+        let version = snapshot
+            .metadata
+            .resource_version
+            .filter(|version| !version.is_empty());
+        if let Some(version) = &version
+            && checked_version(Some(version.clone())).is_none()
+        {
+            return Err(NodeInventoryError::InvalidResponse);
+        }
+        match &resource_version {
+            None => resource_version = Some(version),
+            Some(expected) if expected != &version => {
+                return Err(NodeInventoryError::InvalidResponse);
+            }
+            Some(_) => {}
+        }
+
+        entries.extend(snapshot.items);
+
+        let Some(token) = token else {
+            let mut nodes: Vec<_> = entries
+                .into_iter()
+                .map(NodeEntry::summarize)
+                .collect::<Result<_, _>>()?;
+            nodes.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+            if nodes.windows(2).any(|pair| pair[0].name == pair[1].name) {
+                return Err(NodeInventoryError::InvalidResponse);
+            }
+            return Ok(nodes);
+        };
+        if !validate_continue_token(&token, &mut tokens) {
+            return Err(NodeInventoryError::InvalidResponse);
+        }
+        if loaded == MAX_TOTAL_ITEMS || remaining_bytes == 0 {
+            return Err(NodeInventoryError::IncompleteSnapshot);
+        }
+        params = ListParams::default()
+            .limit(MAX_ITEMS)
+            .continue_token(&token);
     }
-    let mut nodes: Vec<_> = snapshot
-        .items
-        .into_iter()
-        .map(NodeEntry::summarize)
-        .collect::<Result<_, _>>()?;
-    nodes.sort_unstable_by(|left, right| left.name.cmp(&right.name));
-    if nodes.windows(2).any(|pair| pair[0].name == pair[1].name) {
-        return Err(NodeInventoryError::InvalidResponse);
-    }
-    Ok(nodes)
+
+    Err(NodeInventoryError::IncompleteSnapshot)
 }
 
 #[derive(Clone, Deserialize)]
@@ -331,8 +387,6 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_cross_scope_denied_and_incomplete_responses() {
-        let mut continued = snapshot(Vec::new());
-        continued["metadata"] = json!({"continue":PRIVATE});
         let mut remaining = snapshot(Vec::new());
         remaining["metadata"] = json!({"remainingItemCount":1});
         for (status, body, expected) in [
@@ -347,11 +401,6 @@ mod tests {
                 StatusCode::FORBIDDEN,
                 json!({"message":PRIVATE}),
                 NodeInventoryError::Forbidden,
-            ),
-            (
-                StatusCode::OK,
-                continued,
-                NodeInventoryError::IncompleteSnapshot,
             ),
             (
                 StatusCode::OK,
@@ -376,5 +425,49 @@ mod tests {
             assert_eq!(error, expected);
             assert!(!format!("{error:?} {error}").contains(PRIVATE));
         }
+
+        let mut pages = std::collections::VecDeque::from([
+            (
+                "&limit=500",
+                StatusCode::OK,
+                json!({
+                    "apiVersion": "v1",
+                    "kind": "NodeList",
+                    "metadata": {"resourceVersion": "9", "continue": "page-2", "remainingItemCount": 1},
+                    "items": [{"metadata": {"name": "worker-b", "uid": "uid-b"}}]
+                }),
+            ),
+            (
+                "&limit=500&continue=page-2",
+                StatusCode::OK,
+                json!({
+                    "apiVersion": "v1",
+                    "kind": "NodeList",
+                    "metadata": {"resourceVersion": "9"},
+                    "items": [{"metadata": {"name": "worker-a", "uid": "uid-a"}}]
+                }),
+            ),
+        ]);
+        let paged = Client::new(
+            service_fn(move |request: http::Request<Body>| {
+                let (query, status, body) = pages.pop_front().expect("unexpected request");
+                assert_eq!(request.uri().path(), "/api/v1/nodes");
+                assert_eq!(request.uri().query(), Some(query));
+                future::ready(Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(status)
+                        .body(Body::from(body.to_string().into_bytes()))
+                        .unwrap(),
+                ))
+            }),
+            "default",
+        );
+        let rows = list(&paged).await.unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|node| node.name.as_str())
+                .collect::<Vec<_>>(),
+            ["worker-a", "worker-b"]
+        );
     }
 }

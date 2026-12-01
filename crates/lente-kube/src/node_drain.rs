@@ -388,7 +388,7 @@ mod tests {
         ));
 
         let mut incomplete = list(vec![]);
-        incomplete["metadata"] = json!({"continue": "next"});
+        incomplete["metadata"] = json!({"remainingItemCount": 1});
         let client = fixture([
             (NODE, StatusCode::OK, node(UID)),
             (PODS, StatusCode::OK, incomplete),

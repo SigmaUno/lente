@@ -310,7 +310,7 @@ mod tests {
     #[tokio::test]
     async fn permission_errors_and_incomplete_reads_do_not_hide_known_zeroes() {
         let mut nodes = list("v1", "NodeList", vec![node("a", "True")]);
-        nodes["metadata"]["continue"] = json!("private-token");
+        nodes["metadata"]["remainingItemCount"] = json!(1);
         let client = fixture([
             (
                 PODS,

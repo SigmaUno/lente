@@ -208,7 +208,7 @@ mod tests {
         secret["kind"] = json!("Secret");
         let full = json!({"kind":"SecretList","apiVersion":"v1","items":[secret]});
         let mut continued = snapshot(vec![]);
-        continued["metadata"] = json!({"continue":PRIVATE});
+        continued["metadata"] = json!({"remainingItemCount":1});
         for (status, body, expected) in [
             (
                 StatusCode::FORBIDDEN,

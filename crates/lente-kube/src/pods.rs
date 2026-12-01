@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use k8s_openapi::{
@@ -13,10 +13,15 @@ use thiserror::Error;
 
 use crate::{
     kubeconfig::{ExecTrustError, credential_refresh_error, has_credential_command},
-    resources::{dns_subdomain, valid_resource_uid, validate_namespace},
+    resources::{
+        MAX_PAGES, MAX_TOTAL_ITEMS, dns_subdomain, valid_resource_uid, validate_continue_token,
+        validate_namespace,
+    },
+    watch_stream::checked_version,
 };
 
 pub(crate) const MAX_PODS: u32 = 500;
+pub(crate) const MAX_PODS_SNAPSHOT: usize = MAX_TOTAL_ITEMS;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -95,58 +100,112 @@ pub(crate) async fn list_with_client(client: &Client) -> Result<Vec<PodSummary>,
 
 pub(crate) async fn fetch_snapshot(client: &Client) -> Result<ObjectList<Pod>, PodListError> {
     let namespace = client.default_namespace();
-    let request = Request::new(Pod::url_path(&(), Some(namespace)))
-        .list(&ListParams::default().limit(MAX_PODS))
-        .map_err(|_| PodListError::InvalidNamespace)?;
+    let mut params = ListParams::default().limit(MAX_PODS);
+    let mut resource_version: Option<Option<String>> = None;
+    let mut tokens = HashSet::new();
+    let mut remaining_bytes = MAX_RESPONSE_BYTES;
+    let mut combined: Option<ObjectList<Pod>> = None;
 
-    let bytes = tokio::time::timeout(REQUEST_TIMEOUT, async {
-        let response = client
-            .send(request.map(Into::into))
-            .await
-            .map_err(|err| match err {
-                kube::Error::Auth(_) => PodListError::Credentials,
-                err => credential_refresh_error(&err)
-                    .map_or(PodListError::Connection, PodListError::CredentialRefresh),
-            })?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(match status.as_u16() {
-                401 => PodListError::Unauthorized,
-                403 => PodListError::Forbidden,
-                404 => PodListError::NotFound,
-                429 => PodListError::RateLimited,
-                code => PodListError::Api(code),
-            });
-        }
-        Limited::new(response.into_body(), MAX_RESPONSE_BYTES)
-            .collect()
-            .await
-            .map(|body| body.to_bytes())
-            .map_err(|err| {
-                if err.is::<LengthLimitError>() {
-                    PodListError::SnapshotTooLarge
-                } else {
-                    PodListError::Connection
-                }
-            })
-    })
-    .await
-    .map_err(|_| PodListError::Timeout)??;
+    for _ in 0..MAX_PAGES {
+        let request = Request::new(Pod::url_path(&(), Some(namespace)))
+            .list(&params)
+            .map_err(|_| PodListError::InvalidNamespace)?;
 
-    decode_snapshot(&bytes)
-}
+        let (status, bytes) = tokio::time::timeout(REQUEST_TIMEOUT, async {
+            let response = client
+                .send(request.map(Into::into))
+                .await
+                .map_err(|err| match err {
+                    kube::Error::Auth(_) => PodListError::Credentials,
+                    err => credential_refresh_error(&err)
+                        .map_or(PodListError::Connection, PodListError::CredentialRefresh),
+                })?;
+            let status = response.status();
+            if !status.is_success() {
+                return Err(match status.as_u16() {
+                    401 => PodListError::Unauthorized,
+                    403 => PodListError::Forbidden,
+                    404 => PodListError::NotFound,
+                    429 => PodListError::RateLimited,
+                    code => PodListError::Api(code),
+                });
+            }
+            Limited::new(response.into_body(), remaining_bytes)
+                .collect()
+                .await
+                .map(|body| (status, body.to_bytes()))
+                .map_err(|err| {
+                    if err.is::<LengthLimitError>() {
+                        PodListError::SnapshotTooLarge
+                    } else {
+                        PodListError::Connection
+                    }
+                })
+        })
+        .await
+        .map_err(|_| PodListError::Timeout)??;
 
-fn decode_snapshot(bytes: &[u8]) -> Result<ObjectList<Pod>, PodListError> {
-    let list: ObjectList<Pod> =
-        serde_json::from_slice(bytes).map_err(|_| PodListError::InvalidResponse)?;
-    // simplify: one page per snapshot. Use bounded continuation requests if larger namespaces are needed.
-    if list.items.len() > MAX_PODS as usize
-        || list
+        remaining_bytes -= bytes.len();
+        let page = decode_page(&bytes)?;
+        let token = page
             .metadata
             .continue_
-            .as_ref()
-            .is_some_and(|token| !token.is_empty())
-    {
+            .clone()
+            .filter(|token| !token.is_empty());
+        let remaining = usize::try_from(page.metadata.remaining_item_count.unwrap_or(0))
+            .map_err(|_| PodListError::InvalidResponse)?;
+        let loaded = combined.as_ref().map_or(0, |list| list.items.len()) + page.items.len();
+        if status != http::StatusCode::OK
+            || loaded > MAX_PODS_SNAPSHOT
+            || remaining > MAX_PODS_SNAPSHOT - loaded
+            || (remaining > 0 && token.is_none())
+        {
+            return Err(PodListError::SnapshotTooLarge);
+        }
+
+        let version = page
+            .metadata
+            .resource_version
+            .clone()
+            .filter(|version| !version.is_empty());
+        if let Some(version) = &version
+            && checked_version(Some(version.clone())).is_none()
+        {
+            return Err(PodListError::InvalidResponse);
+        }
+        match &resource_version {
+            None => resource_version = Some(version),
+            Some(expected) if expected != &version => return Err(PodListError::InvalidResponse),
+            Some(_) => {}
+        }
+
+        match &mut combined {
+            None => combined = Some(page),
+            Some(list) => list.items.extend(page.items),
+        }
+
+        let Some(token) = token else {
+            let mut list = combined.expect("at least one page loaded");
+            list.metadata.continue_ = None;
+            list.metadata.remaining_item_count = None;
+            return Ok(list);
+        };
+        if !validate_continue_token(&token, &mut tokens) {
+            return Err(PodListError::InvalidResponse);
+        }
+        if loaded == MAX_PODS_SNAPSHOT || remaining_bytes == 0 {
+            return Err(PodListError::SnapshotTooLarge);
+        }
+        params = ListParams::default().limit(MAX_PODS).continue_token(&token);
+    }
+
+    Err(PodListError::SnapshotTooLarge)
+}
+
+fn decode_page(bytes: &[u8]) -> Result<ObjectList<Pod>, PodListError> {
+    let list: ObjectList<Pod> =
+        serde_json::from_slice(bytes).map_err(|_| PodListError::InvalidResponse)?;
+    if list.items.len() > MAX_PODS as usize {
         return Err(PodListError::SnapshotTooLarge);
     }
     Ok(list)
@@ -255,10 +314,115 @@ pub(crate) fn pod_status(status: &PodStatus) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{PodListError, PodSummary, decode_snapshot, summaries};
+    use std::{
+        collections::VecDeque,
+        convert::Infallible,
+        sync::{Arc, Mutex},
+    };
+
+    use http::{Request, Response, StatusCode};
+    use kube::{Client, client::Body};
+    use tower::service_fn;
+
+    use super::{PodListError, PodSummary, decode_page, list_with_client, summaries};
 
     fn decode_summaries(bytes: &[u8], namespace: &str) -> Result<Vec<PodSummary>, PodListError> {
-        summaries(decode_snapshot(bytes)?, namespace)
+        summaries(decode_page(bytes)?, namespace)
+    }
+
+    fn sequence_fixture(
+        namespace: &'static str,
+        responses: Vec<(&'static str, StatusCode, &'static [u8])>,
+    ) -> Client {
+        let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
+        Client::new(
+            service_fn(move |request: Request<Body>| {
+                let queue = Arc::clone(&queue);
+                async move {
+                    let (expected_query, status, body) = queue
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .expect("unexpected request");
+                    assert_eq!(
+                        request.uri().path(),
+                        format!("/api/v1/namespaces/{namespace}/pods")
+                    );
+                    assert_eq!(request.uri().query().unwrap_or_default(), expected_query);
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(status)
+                            .body(Body::from(body.to_vec()))
+                            .unwrap(),
+                    )
+                }
+            }),
+            namespace,
+        )
+    }
+
+    #[tokio::test]
+    async fn paginates_pod_snapshots_and_rejects_expired_or_skewed_pages() {
+        let client = sequence_fixture(
+            "team",
+            vec![
+                (
+                    "&limit=500",
+                    StatusCode::OK,
+                    br#"{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"7","continue":"next","remainingItemCount":1},"items":[{"metadata":{"name":"zeta","namespace":"team"}}]}"#,
+                ),
+                (
+                    "&limit=500&continue=next",
+                    StatusCode::OK,
+                    br#"{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"7"},"items":[{"metadata":{"name":"alpha","namespace":"team"}}]}"#,
+                ),
+            ],
+        );
+        let pods = list_with_client(&client).await.unwrap();
+        assert_eq!(
+            pods.iter().map(|pod| pod.name.as_str()).collect::<Vec<_>>(),
+            ["alpha", "zeta"]
+        );
+
+        let expired = sequence_fixture(
+            "team",
+            vec![
+                (
+                    "&limit=500",
+                    StatusCode::OK,
+                    br#"{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"7","continue":"next"},"items":[]}"#,
+                ),
+                (
+                    "&limit=500&continue=next",
+                    StatusCode::GONE,
+                    br#"{"message":"expired"}"#,
+                ),
+            ],
+        );
+        assert!(matches!(
+            list_with_client(&expired).await,
+            Err(PodListError::Api(410))
+        ));
+
+        let skewed = sequence_fixture(
+            "team",
+            vec![
+                (
+                    "&limit=500",
+                    StatusCode::OK,
+                    br#"{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"7","continue":"next"},"items":[]}"#,
+                ),
+                (
+                    "&limit=500&continue=next",
+                    StatusCode::OK,
+                    br#"{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"8"},"items":[]}"#,
+                ),
+            ],
+        );
+        assert!(matches!(
+            list_with_client(&skewed).await,
+            Err(PodListError::InvalidResponse)
+        ));
     }
 
     #[test]

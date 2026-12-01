@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use k8s_openapi::{
     apimachinery::pkg::{
         api::resource::Quantity,
@@ -12,8 +14,12 @@ use kube::{
 };
 use thiserror::Error;
 
-use crate::resources::{
-    MAX_ITEMS, ResourceListError, client, dns_subdomain, request_json, validate_namespace,
+use crate::{
+    resources::{
+        MAX_ITEMS, MAX_PAGES, MAX_RESPONSE_BYTES, MAX_TOTAL_ITEMS, ResourceListError, client,
+        dns_subdomain, request_body_with_limit, validate_continue_token, validate_namespace,
+    },
+    watch_stream::checked_version,
 };
 
 const API_VERSION: &str = "metrics.k8s.io/v1beta1";
@@ -45,7 +51,7 @@ pub enum MetricsError {
     Forbidden(&'static str),
     #[error("The Kubernetes Metrics API returned invalid {0} metrics.")]
     InvalidResponse(&'static str),
-    #[error("The {0} metrics snapshot exceeds the browser's single-page limit.")]
+    #[error("The {0} metrics snapshot exceeds the browser's snapshot limit.")]
     IncompleteSnapshot(&'static str),
     #[error(transparent)]
     Request(#[from] ResourceListError),
@@ -143,65 +149,117 @@ async fn snapshot<T: DeserializeOwned>(
             format!("/apis/{API_VERSION}/nodes"),
         )
     };
-    let request = Request::new(path)
-        .list(&ListParams::default().limit(MAX_ITEMS))
-        .map_err(|_| ResourceListError::ClientSetup)?;
-    let list: MetricsList<T> = request_json(client, request, "Kubernetes resource metrics")
+    let invalid = || MetricsError::InvalidResponse(resource);
+    let mut params = ListParams::default().limit(MAX_ITEMS);
+    let mut resource_version: Option<Option<String>> = None;
+    let mut tokens = HashSet::new();
+    let mut remaining_bytes = MAX_RESPONSE_BYTES;
+    let mut samples = Vec::new();
+
+    for _ in 0..MAX_PAGES {
+        let request = Request::new(path.clone())
+            .list(&params)
+            .map_err(|_| ResourceListError::ClientSetup)?;
+        let (status, bytes) = request_body_with_limit(
+            client,
+            request,
+            "Kubernetes resource metrics",
+            None,
+            remaining_bytes,
+        )
         .await
         .map_err(|err| match err {
             ResourceListError::Api { status: 404, .. } => MetricsError::ApiAbsent,
             ResourceListError::Api { status: 503, .. } => MetricsError::ApiUnavailable,
             ResourceListError::Api { status: 403, .. } => MetricsError::Forbidden(resource),
+            ResourceListError::Api { status: 410, .. } => {
+                MetricsError::IncompleteSnapshot(resource)
+            }
             ResourceListError::InvalidResponse(_) => MetricsError::InvalidResponse(resource),
             err => err.into(),
         })?;
-    let invalid = || MetricsError::InvalidResponse(resource);
-    if list.api_version != API_VERSION || list.kind != list_kind {
-        return Err(invalid());
-    }
-    // simplify: Require one complete page; use bounded pagination for larger snapshots.
-    if list.items.len() > MAX_ITEMS as usize
-        || list
+        remaining_bytes -= bytes.as_ref().len();
+        let list: MetricsList<T> = serde_json::from_slice(bytes.as_ref()).map_err(|_| invalid())?;
+        if list.api_version != API_VERSION || list.kind != list_kind {
+            return Err(invalid());
+        }
+
+        let token = list.metadata.continue_.filter(|token| !token.is_empty());
+        let remaining = usize::try_from(list.metadata.remaining_item_count.unwrap_or(0))
+            .map_err(|_| invalid())?;
+        let loaded = samples.len() + list.items.len();
+        if status != http::StatusCode::OK
+            || list.items.len() > MAX_ITEMS as usize
+            || loaded > MAX_TOTAL_ITEMS
+            || remaining > MAX_TOTAL_ITEMS - loaded
+            || (remaining > 0 && token.is_none())
+        {
+            return Err(MetricsError::IncompleteSnapshot(resource));
+        }
+
+        let version = list
             .metadata
-            .continue_
-            .is_some_and(|token| !token.is_empty())
-    {
-        return Err(MetricsError::IncompleteSnapshot(resource));
-    }
-    let mut samples = Vec::with_capacity(list.items.len());
-    for item in list.items {
-        let declared_namespace = item.metadata.namespace.filter(|ns| !ns.is_empty());
-        if declared_namespace.as_deref() != namespace
-            || item
-                .api_version
-                .as_deref()
-                .is_some_and(|value| value != API_VERSION)
-            || item.kind.as_deref().is_some_and(|value| value != kind)
-            || !item
-                .window
-                .parse::<SignedDuration>()
-                .is_ok_and(|window| !window.is_negative())
+            .resource_version
+            .filter(|version| !version.is_empty());
+        if let Some(version) = &version
+            && checked_version(Some(version.clone())).is_none()
         {
             return Err(invalid());
         }
-        let name = item
-            .metadata
-            .name
-            .filter(|name| dns_subdomain(name))
-            .ok_or_else(invalid)?;
-        samples.push(ResourceMetric {
-            name,
-            namespace: declared_namespace,
-            timestamp: item.timestamp.0,
-            window: item.window,
-            usage: usage(item.data).ok_or_else(invalid)?,
-        });
+        match &resource_version {
+            None => resource_version = Some(version),
+            Some(expected) if expected != &version => return Err(invalid()),
+            Some(_) => {}
+        }
+
+        for item in list.items {
+            let declared_namespace = item.metadata.namespace.filter(|ns| !ns.is_empty());
+            if declared_namespace.as_deref() != namespace
+                || item
+                    .api_version
+                    .as_deref()
+                    .is_some_and(|value| value != API_VERSION)
+                || item.kind.as_deref().is_some_and(|value| value != kind)
+                || !item
+                    .window
+                    .parse::<SignedDuration>()
+                    .is_ok_and(|window| !window.is_negative())
+            {
+                return Err(invalid());
+            }
+            let name = item
+                .metadata
+                .name
+                .filter(|name| dns_subdomain(name))
+                .ok_or_else(invalid)?;
+            samples.push(ResourceMetric {
+                name,
+                namespace: declared_namespace,
+                timestamp: item.timestamp.0,
+                window: item.window,
+                usage: usage(item.data).ok_or_else(invalid)?,
+            });
+        }
+
+        let Some(token) = token else {
+            samples.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+            if samples.windows(2).any(|pair| pair[0].name == pair[1].name) {
+                return Err(invalid());
+            }
+            return Ok(samples);
+        };
+        if !validate_continue_token(&token, &mut tokens) {
+            return Err(invalid());
+        }
+        if loaded == MAX_TOTAL_ITEMS || remaining_bytes == 0 {
+            return Err(MetricsError::IncompleteSnapshot(resource));
+        }
+        params = ListParams::default()
+            .limit(MAX_ITEMS)
+            .continue_token(&token);
     }
-    samples.sort_unstable_by(|left, right| left.name.cmp(&right.name));
-    if samples.windows(2).any(|pair| pair[0].name == pair[1].name) {
-        return Err(invalid());
-    }
-    Ok(samples)
+
+    Err(MetricsError::IncompleteSnapshot(resource))
 }
 
 fn usage(usage: UsageQuantities) -> Option<ResourceUsage> {
@@ -388,12 +446,43 @@ mod tests {
         let empty = fixture("team", NODES, StatusCode::OK, node_list(Vec::new()));
         assert!(node_metrics(&empty).await.unwrap().is_empty());
         let mut incomplete = node_list(Vec::new());
-        incomplete["metadata"] = json!({"continue":"opaque"});
+        incomplete["metadata"] = json!({"remainingItemCount":1});
         let client = fixture("team", NODES, StatusCode::OK, incomplete);
         assert!(matches!(
             node_metrics(&client).await,
             Err(MetricsError::IncompleteSnapshot("nodes"))
         ));
+
+        let mut second_node = node();
+        second_node["metadata"]["name"] = json!("worker-0");
+        let mut page1 = node_list(vec![node()]);
+        page1["metadata"] =
+            json!({"resourceVersion": "11", "continue": "page-2", "remainingItemCount": 1});
+        let mut page2 = node_list(vec![second_node]);
+        page2["metadata"] = json!({"resourceVersion": "11"});
+        let mut pages = std::collections::VecDeque::from([
+            ("&limit=500", page1),
+            ("&limit=500&continue=page-2", page2),
+        ]);
+        let paged = Client::new(
+            service_fn(move |request: Request<Body>| {
+                let (query, body) = pages.pop_front().expect("unexpected metrics request");
+                assert_eq!(request.uri().path(), NODES);
+                assert_eq!(request.uri().query(), Some(query));
+                future::ready(Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Body::from(body.to_string().into_bytes()))
+                        .unwrap(),
+                ))
+            }),
+            "team",
+        );
+        let rows = node_metrics(&paged).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+            ["worker-0", "worker-1"]
+        );
 
         for (path, replacement) in [
             ("/usage/cpu", json!("-7m")),

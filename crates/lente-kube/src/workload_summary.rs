@@ -607,7 +607,7 @@ mod tests {
             .unwrap()
             .remove("uid");
         let mut incomplete = pod_list(Vec::new());
-        incomplete["metadata"] = json!({"continue": "next"});
+        incomplete["metadata"] = json!({"remainingItemCount": 1});
         for (http_status, response, expected_error) in [
             (StatusCode::OK, pod_list(Vec::new()), None),
             (StatusCode::FORBIDDEN, json!({}), Some("Permission denied")),

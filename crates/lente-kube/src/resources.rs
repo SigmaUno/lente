@@ -23,12 +23,22 @@ use crate::{
 };
 
 pub(crate) const MAX_ITEMS: u32 = 500;
+pub(crate) const MAX_PAGES: usize = 10;
+pub(crate) const MAX_TOTAL_ITEMS: usize = 2_000;
+pub(crate) const MAX_TOKEN_BYTES: usize = 4 * 1024;
 pub(crate) const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_EVENT_PAGES: usize = 10;
-pub(crate) const MAX_EVENT_ITEMS: usize = 2_000;
-const MAX_EVENT_TOKEN_BYTES: usize = 4 * 1024;
+const MAX_EVENT_PAGES: usize = MAX_PAGES;
+pub(crate) const MAX_EVENT_ITEMS: usize = MAX_TOTAL_ITEMS;
+const MAX_EVENT_TOKEN_BYTES: usize = MAX_TOKEN_BYTES;
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) fn validate_continue_token(token: &str, seen: &mut HashSet<String>) -> bool {
+    token.len() <= MAX_TOKEN_BYTES
+        && !token.trim().is_empty()
+        && !token.chars().any(char::is_control)
+        && seen.insert(token.to_owned())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeploymentSummary {
@@ -444,30 +454,87 @@ where
 async fn bounded_snapshot<K>(
     client: &Client,
     namespace: Option<&str>,
-    params: ListParams,
+    base_params: ListParams,
 ) -> Result<ObjectList<K>, ResourceListError>
 where
     K: Resource<DynamicType = ()> + ListableResource + DeserializeOwned + Clone,
 {
     let resource = K::URL_PATH_SEGMENT;
-    let (status, snapshot, _) =
-        list_page::<K>(client, namespace, params, MAX_RESPONSE_BYTES).await?;
-    // simplify: Require one complete page; use bounded continuation requests for larger lists.
-    if status != http::StatusCode::OK
-        || snapshot.items.len() > MAX_ITEMS as usize
-        || snapshot
-            .metadata
-            .remaining_item_count
-            .is_some_and(|count| count != 0)
-        || snapshot
+    let mut params = base_params.clone();
+    let mut resource_version: Option<Option<String>> = None;
+    let mut tokens = HashSet::new();
+    let mut remaining_bytes = MAX_RESPONSE_BYTES;
+    let mut combined: Option<ObjectList<K>> = None;
+
+    for _ in 0..MAX_PAGES {
+        let (status, page, bytes) = list_page::<K>(client, namespace, params, remaining_bytes)
+            .await
+            .map_err(|error| match error {
+                ResourceListError::Api { status: 410, .. } => {
+                    ResourceListError::SnapshotExpired(resource)
+                }
+                error => error,
+            })?;
+        let token = page
             .metadata
             .continue_
-            .as_ref()
-            .is_some_and(|token| !token.is_empty())
-    {
-        return Err(ResourceListError::SnapshotTooLarge(resource));
+            .clone()
+            .filter(|token| !token.is_empty());
+        let remaining = usize::try_from(page.metadata.remaining_item_count.unwrap_or(0))
+            .map_err(|_| ResourceListError::InvalidResponse(resource))?;
+        remaining_bytes -= bytes;
+
+        let loaded = combined.as_ref().map_or(0, |list| list.items.len()) + page.items.len();
+        if status != http::StatusCode::OK
+            || page.items.len() > MAX_ITEMS as usize
+            || loaded > MAX_TOTAL_ITEMS
+            || remaining > MAX_TOTAL_ITEMS - loaded
+            || (remaining > 0 && token.is_none())
+        {
+            return Err(ResourceListError::SnapshotTooLarge(resource));
+        }
+
+        let version = page
+            .metadata
+            .resource_version
+            .clone()
+            .filter(|version| !version.is_empty());
+        if let Some(version) = &version
+            && checked_version(Some(version.clone())).is_none()
+        {
+            return Err(ResourceListError::InvalidResponse(resource));
+        }
+        match &resource_version {
+            None => resource_version = Some(version),
+            Some(expected) if expected != &version => {
+                return Err(ResourceListError::InvalidResponse(resource));
+            }
+            Some(_) => {}
+        }
+
+        match &mut combined {
+            None => combined = Some(page),
+            Some(list) => list.items.extend(page.items),
+        }
+
+        let Some(token) = token else {
+            let mut list = combined.expect("at least one page loaded");
+            list.metadata.continue_ = None;
+            list.metadata.remaining_item_count = None;
+            return Ok(list);
+        };
+        if !validate_continue_token(&token, &mut tokens) {
+            return Err(ResourceListError::InvalidResponse(resource));
+        }
+        if loaded == MAX_TOTAL_ITEMS || remaining_bytes == 0 {
+            return Err(ResourceListError::SnapshotTooLarge(resource));
+        }
+        params = ListParams {
+            continue_token: Some(token),
+            ..base_params.clone()
+        };
     }
-    Ok(snapshot)
+    Err(ResourceListError::SnapshotTooLarge(resource))
 }
 
 async fn list_page<K>(
@@ -578,7 +645,7 @@ pub(crate) async fn request_body_with_status(
     .await
 }
 
-async fn request_body_with_limit(
+pub(crate) async fn request_body_with_limit(
     client: &Client,
     request: http::Request<Vec<u8>>,
     resource: &'static str,
@@ -1008,15 +1075,42 @@ mod tests {
         let namespaced = scripted_list(
             "team",
             EVENTS,
-            [event_page(
-                "&limit=500",
-                Some("12"),
-                Some("next"),
-                vec![event("first", "team")],
+            [
+                event_page(
+                    "&limit=500",
+                    Some("12"),
+                    Some("next"),
+                    vec![event("first", "team")],
+                ),
+                event_page(
+                    "&limit=500&continue=next",
+                    Some("12"),
+                    None,
+                    vec![event("second", "team")],
+                ),
+            ],
+        );
+        let paginated = events(&namespaced).await.unwrap();
+        assert_eq!(paginated.len(), 2);
+
+        let truncated = scripted_list(
+            "team",
+            EVENTS,
+            [(
+                "&limit=500".into(),
+                StatusCode::OK,
+                json!({
+                    "apiVersion": "v1",
+                    "kind": "EventList",
+                    "metadata": {"resourceVersion": "12", "remainingItemCount": 1},
+                    "items": [event("first", "team")]
+                })
+                .to_string()
+                .into_bytes(),
             )],
         );
         assert!(matches!(
-            events(&namespaced).await,
+            events(&truncated).await,
             Err(ResourceListError::SnapshotTooLarge("events"))
         ));
     }
@@ -1171,7 +1265,7 @@ mod tests {
         let item = json!({"metadata": {"name": "app", "namespace": "team"}});
         for body in [
             vec![b' '; MAX_RESPONSE_BYTES + 1],
-            json!({"apiVersion": "v1", "kind": "ServiceList", "metadata": {"continue": "opaque"}, "items": []}).to_string().into_bytes(),
+            json!({"apiVersion": "v1", "kind": "ServiceList", "metadata": {"remainingItemCount": 1}, "items": []}).to_string().into_bytes(),
             json!({"apiVersion": "v1", "kind": "ServiceList", "items": vec![item; MAX_ITEMS as usize + 1]}).to_string().into_bytes(),
         ] {
             let client = fixture("team", SERVICES, StatusCode::OK, body);
@@ -1185,6 +1279,110 @@ mod tests {
             let client = fixture("team", SERVICES, StatusCode::OK, body.to_vec());
             assert!(matches!(services(&client).await, Err(ResourceListError::InvalidResponse("services"))));
         }
+    }
+
+    #[tokio::test]
+    async fn paginates_built_in_lists_within_bounds_and_checks_tokens() {
+        let client = scripted_list(
+            "team",
+            SERVICES,
+            [
+                (
+                    "&limit=500".into(),
+                    StatusCode::OK,
+                    json!({
+                        "apiVersion": "v1",
+                        "kind": "ServiceList",
+                        "metadata": {"resourceVersion": "42", "continue": "page-2", "remainingItemCount": 1},
+                        "items": [{"metadata": {"name": "zeta", "namespace": "team"}}]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                (
+                    "&limit=500&continue=page-2".into(),
+                    StatusCode::OK,
+                    json!({
+                        "apiVersion": "v1",
+                        "kind": "ServiceList",
+                        "metadata": {"resourceVersion": "42"},
+                        "items": [{"metadata": {"name": "alpha", "namespace": "team"}}]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+            ],
+        );
+        let list = services(&client).await.unwrap();
+        assert_eq!(
+            list.iter()
+                .map(|service| service.name.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha", "zeta"]
+        );
+
+        let expired = scripted_list(
+            "team",
+            SERVICES,
+            [
+                (
+                    "&limit=500".into(),
+                    StatusCode::OK,
+                    json!({
+                        "apiVersion": "v1",
+                        "kind": "ServiceList",
+                        "metadata": {"resourceVersion": "42", "continue": "page-2"},
+                        "items": [{"metadata": {"name": "zeta", "namespace": "team"}}]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                (
+                    "&limit=500&continue=page-2".into(),
+                    StatusCode::GONE,
+                    br#"{"message":"expired"}"#.to_vec(),
+                ),
+            ],
+        );
+        assert!(matches!(
+            services(&expired).await,
+            Err(ResourceListError::SnapshotExpired("services"))
+        ));
+
+        let skewed = scripted_list(
+            "team",
+            SERVICES,
+            [
+                (
+                    "&limit=500".into(),
+                    StatusCode::OK,
+                    json!({
+                        "apiVersion": "v1",
+                        "kind": "ServiceList",
+                        "metadata": {"resourceVersion": "42", "continue": "page-2"},
+                        "items": [{"metadata": {"name": "zeta", "namespace": "team"}}]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                (
+                    "&limit=500&continue=page-2".into(),
+                    StatusCode::OK,
+                    json!({
+                        "apiVersion": "v1",
+                        "kind": "ServiceList",
+                        "metadata": {"resourceVersion": "43"},
+                        "items": [{"metadata": {"name": "alpha", "namespace": "team"}}]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+            ],
+        );
+        assert!(matches!(
+            services(&skewed).await,
+            Err(ResourceListError::InvalidResponse("services"))
+        ));
     }
 
     #[tokio::test(start_paused = true)]

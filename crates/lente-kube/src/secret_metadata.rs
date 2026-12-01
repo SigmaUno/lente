@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use k8s_openapi::{
     api::core::v1::Secret,
     apimachinery::pkg::apis::meta::v1::{ListMeta, Time},
@@ -10,8 +12,12 @@ use kube::{
 };
 use thiserror::Error;
 
-use crate::resources::{
-    MAX_ITEMS, ResourceListError, client, dns_label, request_body_with_status, validate_namespace,
+use crate::{
+    resources::{
+        MAX_ITEMS, MAX_PAGES, MAX_RESPONSE_BYTES, MAX_TOTAL_ITEMS, ResourceListError, client,
+        dns_label, request_body_with_limit, validate_continue_token, validate_namespace,
+    },
+    watch_stream::checked_version,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,7 +46,7 @@ pub enum SecretMetadataError {
     UnsupportedRepresentation,
     #[error("The server returned invalid or out-of-scope Secret metadata.")]
     InvalidMetadata,
-    #[error("The Secret metadata list exceeds the browser's single-page limit.")]
+    #[error("The Secret metadata list exceeds the browser's snapshot limit.")]
     IncompleteSnapshot,
     #[error("The Secret metadata response exceeds the browser's size limit.")]
     TooLarge,
@@ -73,67 +79,116 @@ pub(crate) async fn list(client: &Client) -> Result<Vec<SecretMetadata>, SecretM
 
 pub(crate) async fn list_fields(
     client: &Client,
-    params: ListParams,
+    base_params: ListParams,
 ) -> Result<Vec<MetadataFields>, SecretMetadataError> {
     let namespace = client.default_namespace();
     validate_namespace(namespace).map_err(safe_error)?;
-    let request = Request::new(Secret::url_path(&(), Some(namespace)))
-        .list_metadata(&params.limit(MAX_ITEMS))
-        .map_err(|_| SecretMetadataError::ClientSetup)?;
-    let (status, body) = request_body_with_status(client, request, "Secret metadata", None)
-        .await
-        .map_err(safe_error)?;
-    let body = body.as_ref();
-    let snapshot: MetadataList<ListMeta, MetadataFields> =
-        serde_json::from_slice(body).map_err(|error| {
-            if error.is_syntax()
-                || error.is_eof()
-                || serde_json::from_slice::<MetadataList<IgnoredAny, IgnoredAny>>(body)
-                    .is_ok_and(|shape| shape.is_metadata())
-            {
-                SecretMetadataError::InvalidMetadata
-            } else {
-                SecretMetadataError::UnsupportedRepresentation
-            }
-        })?;
-    if !snapshot.is_metadata() {
-        return Err(SecretMetadataError::UnsupportedRepresentation);
-    }
-    // simplify: Require one complete page; use bounded metadata-only pagination for larger lists.
-    if status != http::StatusCode::OK
-        || snapshot.items.len() > MAX_ITEMS as usize
-        || snapshot
-            .metadata
-            .remaining_item_count
-            .is_some_and(|count| count != 0)
-        || snapshot
+    let mut params = base_params.clone();
+    let mut resource_version: Option<Option<String>> = None;
+    let mut tokens = HashSet::new();
+    let mut remaining_bytes = MAX_RESPONSE_BYTES;
+    let mut rows = Vec::new();
+
+    for _ in 0..MAX_PAGES {
+        let request = Request::new(Secret::url_path(&(), Some(namespace)))
+            .list_metadata(&params.limit(MAX_ITEMS))
+            .map_err(|_| SecretMetadataError::ClientSetup)?;
+        let (status, body) =
+            request_body_with_limit(client, request, "Secret metadata", None, remaining_bytes)
+                .await
+                .map_err(|error| match error {
+                    ResourceListError::Api { status: 410, .. } => {
+                        SecretMetadataError::IncompleteSnapshot
+                    }
+                    error => safe_error(error),
+                })?;
+        let body = body.as_ref();
+        remaining_bytes -= body.len();
+        let snapshot: MetadataList<ListMeta, MetadataFields> = serde_json::from_slice(body)
+            .map_err(|error| {
+                if error.is_syntax()
+                    || error.is_eof()
+                    || serde_json::from_slice::<MetadataList<IgnoredAny, IgnoredAny>>(body)
+                        .is_ok_and(|shape| shape.is_metadata())
+                {
+                    SecretMetadataError::InvalidMetadata
+                } else {
+                    SecretMetadataError::UnsupportedRepresentation
+                }
+            })?;
+        if !snapshot.is_metadata() {
+            return Err(SecretMetadataError::UnsupportedRepresentation);
+        }
+
+        let token = snapshot
             .metadata
             .continue_
-            .is_some_and(|token| !token.is_empty())
-    {
-        return Err(SecretMetadataError::IncompleteSnapshot);
-    }
-    let mut rows = Vec::with_capacity(snapshot.items.len());
-    for item in snapshot.items {
-        let fields = item.metadata;
-        if fields.namespace != namespace
-            || fields.name.len() > 253
-            || !fields.name.split('.').all(dns_label)
-            || fields.uid.is_empty()
-            || fields
-                .uid
-                .chars()
-                .any(|value| value.is_control() || value.is_whitespace())
+            .filter(|token| !token.is_empty());
+        let remaining = usize::try_from(snapshot.metadata.remaining_item_count.unwrap_or(0))
+            .map_err(|_| SecretMetadataError::InvalidMetadata)?;
+        let loaded = rows.len() + snapshot.items.len();
+        if status != http::StatusCode::OK
+            || snapshot.items.len() > MAX_ITEMS as usize
+            || loaded > MAX_TOTAL_ITEMS
+            || remaining > MAX_TOTAL_ITEMS - loaded
+            || (remaining > 0 && token.is_none())
+        {
+            return Err(SecretMetadataError::IncompleteSnapshot);
+        }
+
+        let version = snapshot
+            .metadata
+            .resource_version
+            .filter(|version| !version.is_empty());
+        if let Some(version) = &version
+            && checked_version(Some(version.clone())).is_none()
         {
             return Err(SecretMetadataError::InvalidMetadata);
         }
-        rows.push(fields);
+        match &resource_version {
+            None => resource_version = Some(version),
+            Some(expected) if expected != &version => {
+                return Err(SecretMetadataError::InvalidMetadata);
+            }
+            Some(_) => {}
+        }
+
+        for item in snapshot.items {
+            let fields = item.metadata;
+            if fields.namespace != namespace
+                || fields.name.len() > 253
+                || !fields.name.split('.').all(dns_label)
+                || fields.uid.is_empty()
+                || fields
+                    .uid
+                    .chars()
+                    .any(|value| value.is_control() || value.is_whitespace())
+            {
+                return Err(SecretMetadataError::InvalidMetadata);
+            }
+            rows.push(fields);
+        }
+
+        let Some(token) = token else {
+            rows.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+            if rows.windows(2).any(|pair| pair[0].name == pair[1].name) {
+                return Err(SecretMetadataError::InvalidMetadata);
+            }
+            return Ok(rows);
+        };
+        if !validate_continue_token(&token, &mut tokens) {
+            return Err(SecretMetadataError::InvalidMetadata);
+        }
+        if loaded == MAX_TOTAL_ITEMS || remaining_bytes == 0 {
+            return Err(SecretMetadataError::IncompleteSnapshot);
+        }
+        params = ListParams {
+            continue_token: Some(token),
+            ..base_params.clone()
+        };
     }
-    rows.sort_unstable_by(|left, right| left.name.cmp(&right.name));
-    if rows.windows(2).any(|pair| pair[0].name == pair[1].name) {
-        return Err(SecretMetadataError::InvalidMetadata);
-    }
-    Ok(rows)
+
+    Err(SecretMetadataError::IncompleteSnapshot)
 }
 
 #[derive(Deserialize)]
@@ -355,8 +410,6 @@ mod tests {
             Err(SecretMetadataError::InvalidNamespace)
         );
 
-        let mut continued = metadata_list(Vec::new());
-        continued["metadata"] = json!({"continue":PRIVATE});
         let mut remaining = metadata_list(Vec::new());
         remaining["metadata"] = json!({"remainingItemCount":1});
         for (body, expected) in [
@@ -368,7 +421,6 @@ mod tests {
                 metadata_list(vec![item("over-limit", "team"); MAX_ITEMS as usize + 1]),
                 SecretMetadataError::IncompleteSnapshot,
             ),
-            (continued, SecretMetadataError::IncompleteSnapshot),
             (remaining, SecretMetadataError::IncompleteSnapshot),
         ] {
             let client = fixture("team", StatusCode::OK, body.to_string().into_bytes());
@@ -383,6 +435,40 @@ mod tests {
         assert_eq!(
             list(&client).await,
             Err(SecretMetadataError::IncompleteSnapshot)
+        );
+
+        let mut page1 = metadata_list(vec![item("zeta", "team")]);
+        page1["metadata"] =
+            json!({"resourceVersion": "3", "continue": "page-2", "remainingItemCount": 1});
+        let mut page2 = metadata_list(vec![item("alpha", "team")]);
+        page2["metadata"] = json!({"resourceVersion": "3"});
+        let mut pages = std::collections::VecDeque::from([
+            ("&limit=500", page1),
+            ("&limit=500&continue=page-2", page2),
+        ]);
+        let paged = Client::new(
+            service_fn(move |request: http::Request<Body>| {
+                let (query, body) = pages.pop_front().expect("unexpected request");
+                assert_eq!(request.uri().path(), PATH);
+                assert_eq!(request.uri().query(), Some(query));
+                let accepts: Vec<_> = request.headers().get_all(ACCEPT).iter().collect();
+                assert_eq!(
+                    accepts,
+                    ["application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1"]
+                );
+                future::ready(Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Body::from(body.to_string().into_bytes()))
+                        .unwrap(),
+                ))
+            }),
+            "team",
+        );
+        let rows = list(&paged).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+            ["alpha", "zeta"]
         );
     }
 }

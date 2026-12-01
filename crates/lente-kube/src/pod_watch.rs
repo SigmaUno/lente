@@ -10,7 +10,9 @@ use tokio::{sync::watch, time::Instant};
 
 use crate::{
     kubeconfig::ExecTrustError,
-    pods::{MAX_PODS, PodListError, PodSummary, fetch_snapshot, pod_client, summarize_pod},
+    pods::{
+        MAX_PODS_SNAPSHOT, PodListError, PodSummary, fetch_snapshot, pod_client, summarize_pod,
+    },
     resources::{dns_subdomain, validate_namespace},
     watch_stream::{self, MAX_BACKOFF, MIN_BACKOFF, OPEN_TIMEOUT, TransportError, WATCH_SECONDS},
 };
@@ -241,7 +243,7 @@ fn apply_event(
     let changed = if deleted {
         cache.pods.remove(&summary.name).is_some()
     } else if cache.pods.get(&summary.name) != Some(&summary) {
-        if cache.pods.len() >= MAX_PODS as usize && !cache.pods.contains_key(&summary.name) {
+        if cache.pods.len() >= MAX_PODS_SNAPSHOT && !cache.pods.contains_key(&summary.name) {
             return Err(PodWatchError::TooManyPods);
         }
         cache.pods.insert(summary.name.clone(), summary);
@@ -473,7 +475,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_incomplete_lists_oversized_frames_and_foreign_events() {
-        const PARTIAL: &[u8] = br#"{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"10","continue":"more"},"items":[]}"#;
+        const PARTIAL: &[u8] = br#"{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"10","remainingItemCount":1},"items":[]}"#;
         let client = fixture([(None, StatusCode::OK, Either::Left(Full::new(PARTIAL)))]);
         let (updates, _receiver) = watch::channel(PodWatchState::default());
         assert!(matches!(
@@ -502,7 +504,7 @@ mod tests {
         ));
         assert!(cache.pods.is_empty());
 
-        for index in 0..MAX_PODS {
+        for index in 0..MAX_PODS_SNAPSHOT {
             let name = format!("existing-{index}");
             cache.pods.insert(
                 name.clone(),
@@ -524,7 +526,7 @@ mod tests {
             ),
             Err(PodWatchError::TooManyPods)
         ));
-        assert_eq!(cache.pods.len(), MAX_PODS as usize);
+        assert_eq!(cache.pods.len(), MAX_PODS_SNAPSHOT);
         assert!(cache.version.is_none());
     }
 }

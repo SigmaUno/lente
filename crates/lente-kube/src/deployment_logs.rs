@@ -893,7 +893,7 @@ mod tests {
         let [dep, sets, _] = verified_inventory(vec![]);
         let incomplete = ok(
             PODS,
-            json!({"apiVersion":"v1","kind":"PodList","metadata":{"continue":"next"},"items":[]}),
+            json!({"apiVersion":"v1","kind":"PodList","metadata":{"remainingItemCount":1},"items":[]}),
         );
         let client = fixture(vec![dep, sets, incomplete]);
         assert!(matches!(

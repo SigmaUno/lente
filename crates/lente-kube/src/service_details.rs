@@ -319,7 +319,7 @@ mod tests {
         let mut other = slice("outside", "web", Some(SERVICE_UID));
         other["metadata"]["namespace"] = json!("other");
         let mut incomplete = slice_list(vec![slice("partial", "web", Some(SERVICE_UID))]);
-        incomplete["metadata"] = json!({"continue":"private-continuation"});
+        incomplete["metadata"] = json!({"remainingItemCount":1});
         let mut omitted = slice_list(vec![]);
         omitted["metadata"] = json!({"remainingItemCount": 1});
         for (status, body, expected) in [

@@ -468,7 +468,7 @@ mod tests {
         let mut malformed = pod("malformed", "team", "malformed-uid", "Running");
         malformed["spec"]["containers"][0]["resources"] = json!({"requests":{"cpu":"-1m"}});
         let mut incomplete = list(vec![]);
-        incomplete.2["metadata"] = json!({"continue":"more"});
+        incomplete.2["metadata"] = json!({"remainingItemCount":1});
         let duplicate = pod("duplicate", "team", "same-uid", "Pending");
         for (step, expected) in [
             (

@@ -17,12 +17,18 @@ use thiserror::Error;
 use crate::{
     kubeconfig::{ExecTrustError, credential_refresh_error, has_credential_command},
     pods::{pod_controller, pod_status},
-    resources::{dns_label, event_time, manifest_yaml, valid_resource_uid, validate_namespace},
+    resources::{
+        dns_label, event_time, manifest_yaml, valid_resource_uid, validate_continue_token,
+        validate_namespace,
+    },
+    watch_stream::checked_version,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_EVENTS: u32 = 100;
+const MAX_EVENT_PAGES: usize = 5;
+const MAX_TOTAL_EVENTS: usize = 500;
 pub const POD_EVIDENCE_CONDITION_LIMIT: usize = 16;
 pub const POD_EVIDENCE_EVENT_LIMIT: usize = 12;
 const POD_EVIDENCE_EVENT_COUNT_LIMIT: u32 = 10_000;
@@ -269,7 +275,8 @@ async fn describe(
                 })
                 .collect();
             if truncated {
-                details.events_error = Some("Only the first page of pod events is shown.".into());
+                details.events_error =
+                    Some("Additional pod events exceeded the browser's snapshot limit.".into());
             }
         }
         Err(PodDetailsError::Api(403)) => {
@@ -368,28 +375,96 @@ async fn related_events(
         .replace('\\', "\\\\")
         .replace(',', "\\,")
         .replace('=', "\\=");
-    let request = Request::new(Event::url_path(&(), Some(&pod.namespace)))
-        .list(
-            &ListParams::default()
-                .limit(MAX_EVENTS)
-                .fields(&format!("involvedObject.uid={uid}")),
-        )
-        .map_err(|_| PodDetailsError::InvalidResponse)?;
-    let events: ObjectList<Event> = fetch(client, request).await?;
-    if events.items.len() > MAX_EVENTS as usize {
-        return Err(PodDetailsError::ResponseTooLarge);
-    }
-    // simplify: Report one page; use bounded pagination to show additional events.
-    let truncated = events
-        .metadata
-        .continue_
-        .is_some_and(|token| !token.is_empty())
-        || events
+    let field_selector = format!("involvedObject.uid={uid}");
+    let mut continue_token: Option<String> = None;
+    let mut resource_version: Option<Option<String>> = None;
+    let mut tokens = HashSet::new();
+    let mut remaining_bytes = MAX_RESPONSE_BYTES;
+    let mut all_events = Vec::new();
+    let mut truncated = false;
+
+    for page_index in 0..MAX_EVENT_PAGES {
+        let mut params = ListParams::default()
+            .limit(MAX_EVENTS)
+            .fields(&field_selector);
+        if let Some(token) = &continue_token {
+            params = params.continue_token(token);
+        }
+        let request = Request::new(Event::url_path(&(), Some(&pod.namespace)))
+            .list(&params)
+            .map_err(|_| PodDetailsError::InvalidResponse)?;
+        let (events, bytes) =
+            match fetch_with_limit::<ObjectList<Event>>(client, request, remaining_bytes).await {
+                Ok(result) => result,
+                Err(_) if page_index > 0 => {
+                    truncated = true;
+                    break;
+                }
+                Err(err) => return Err(err),
+            };
+        if events.items.len() > MAX_EVENTS as usize {
+            if page_index > 0 {
+                truncated = true;
+                break;
+            }
+            return Err(PodDetailsError::ResponseTooLarge);
+        }
+        remaining_bytes -= bytes;
+
+        let version = events
+            .metadata
+            .resource_version
+            .clone()
+            .filter(|version| !version.is_empty());
+        if let Some(version) = &version
+            && checked_version(Some(version.clone())).is_none()
+        {
+            if page_index > 0 {
+                truncated = true;
+                break;
+            }
+            return Err(PodDetailsError::InvalidResponse);
+        }
+        match &resource_version {
+            None => resource_version = Some(version),
+            Some(expected) if expected != &version => {
+                truncated = true;
+                break;
+            }
+            Some(_) => {}
+        }
+
+        let token = events.metadata.continue_.filter(|token| !token.is_empty());
+        let has_remaining = events
             .metadata
             .remaining_item_count
             .is_some_and(|count| count > 0);
-    let mut events: Vec<_> = events
-        .items
+        let available = MAX_TOTAL_EVENTS.saturating_sub(all_events.len());
+        if events.items.len() > available {
+            all_events.extend(events.items.into_iter().take(available));
+            truncated = true;
+            break;
+        }
+        all_events.extend(events.items);
+
+        let Some(token) = token else {
+            if has_remaining {
+                truncated = true;
+            }
+            break;
+        };
+        if page_index + 1 == MAX_EVENT_PAGES
+            || all_events.len() >= MAX_TOTAL_EVENTS
+            || remaining_bytes == 0
+            || !validate_continue_token(&token, &mut tokens)
+        {
+            truncated = true;
+            break;
+        }
+        continue_token = Some(token);
+    }
+
+    let mut events: Vec<_> = all_events
         .into_iter()
         .filter(|event| {
             let object = &event.involved_object;
@@ -500,6 +575,16 @@ async fn fetch<T: DeserializeOwned>(
     client: &Client,
     request: http::Request<Vec<u8>>,
 ) -> Result<T, PodDetailsError> {
+    fetch_with_limit(client, request, MAX_RESPONSE_BYTES)
+        .await
+        .map(|(value, _)| value)
+}
+
+async fn fetch_with_limit<T: DeserializeOwned>(
+    client: &Client,
+    request: http::Request<Vec<u8>>,
+    byte_limit: usize,
+) -> Result<(T, usize), PodDetailsError> {
     tokio::time::timeout(REQUEST_TIMEOUT, async {
         let response = client
             .send(request.map(Into::into))
@@ -517,7 +602,7 @@ async fn fetch<T: DeserializeOwned>(
             status if !status.is_success() => return Err(PodDetailsError::Api(status.as_u16())),
             _ => {}
         }
-        let body = Limited::new(response.into_body(), MAX_RESPONSE_BYTES)
+        let body = Limited::new(response.into_body(), byte_limit)
             .collect()
             .await
             .map_err(|err| {
@@ -526,8 +611,12 @@ async fn fetch<T: DeserializeOwned>(
                 } else {
                     PodDetailsError::Connection
                 }
-            })?;
-        serde_json::from_slice(&body.to_bytes()).map_err(|_| PodDetailsError::InvalidResponse)
+            })?
+            .to_bytes();
+        let len = body.len();
+        serde_json::from_slice(&body)
+            .map(|value| (value, len))
+            .map_err(|_| PodDetailsError::InvalidResponse)
     })
     .await
     .map_err(|_| PodDetailsError::Timeout)?
@@ -814,7 +903,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn keeps_pod_details_when_events_are_forbidden_or_truncated() {
-        let list = json!({"metadata": {"continue": "opaque"}, "items": [
+        let list = json!({"metadata": {"remainingItemCount": 1}, "items": [
             event("current-uid", "team", "Evicted", "2026-11-30T09:02:00Z"),
         ]});
         for (status, body, count, message) in [
@@ -828,7 +917,7 @@ pub(crate) mod tests {
                 StatusCode::OK,
                 serde_json::to_vec(&list).unwrap(),
                 1,
-                "first page",
+                "snapshot limit",
             ),
         ] {
             let client = fixture([(StatusCode::OK, POD.as_bytes().to_vec()), (status, body)]);
@@ -851,6 +940,37 @@ pub(crate) mod tests {
             assert!(error.contains(message));
             assert!(!error.contains("synthetic-secret"));
         }
+
+        let page1 = json!({
+            "metadata": {"resourceVersion": "5", "continue": "page-2"},
+            "items": [event("current-uid", "team", "Pulled", "2026-11-30T09:01:00Z")]
+        });
+        let page2 = json!({
+            "metadata": {"resourceVersion": "5"},
+            "items": [event("current-uid", "team", "Started", "2026-11-30T09:02:00Z")]
+        });
+        let client = fixture([
+            (StatusCode::OK, POD.as_bytes().to_vec()),
+            (StatusCode::OK, serde_json::to_vec(&page1).unwrap()),
+            (StatusCode::OK, serde_json::to_vec(&page2).unwrap()),
+        ]);
+        let details = describe(&client, "team", "example.pod").await.unwrap();
+        assert_eq!(
+            details
+                .events
+                .iter()
+                .map(|event| event.reason.as_str())
+                .collect::<Vec<_>>(),
+            ["Started", "Pulled"]
+        );
+        assert!(details.events_error.is_none());
+        assert!(matches!(
+            details.evidence.events,
+            PodEventsEvidence::Ready {
+                truncated: false,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]
