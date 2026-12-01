@@ -945,14 +945,15 @@ impl Browser {
                             .h_7()
                             .icon(IconName::SquareTerminal)
                             .label("Terminal")
+                            .tooltip("Open local terminal")
                             .selected(self.dock.open && self.dock.active == DockTab::Terminal)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 if this.dock.open && this.dock.active == DockTab::Terminal {
                                     this.dock.toggle_open();
+                                    cx.notify();
                                 } else {
-                                    this.dock.open_tab(DockTab::Terminal);
+                                    this.open_dock_terminal(window, cx);
                                 }
-                                cx.notify();
                             })),
                     )
                     .child(
@@ -961,14 +962,15 @@ impl Browser {
                             .h_7()
                             .icon(IconName::Bot)
                             .label("AI")
+                            .tooltip("Open AI CLI terminal (codex, agy, claude…)")
                             .selected(self.dock.open && self.dock.active == DockTab::Ai)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 if this.dock.open && this.dock.active == DockTab::Ai {
                                     this.dock.toggle_open();
+                                    cx.notify();
                                 } else {
-                                    this.dock.open_tab(DockTab::Ai);
+                                    this.open_dock_ai(window, cx);
                                 }
-                                cx.notify();
                             })),
                     )
                     .child(palette_button(self.locale).on_click(cx.listener(
@@ -1021,21 +1023,24 @@ impl Browser {
                         })),
                 )
             })
-            .when(self.namespace_override.is_some(), |bar| {
-                bar.child(
-                    Button::new("reset-namespace")
-                        .ghost()
-                        .h_7()
-                        .w_7()
-                        .icon(IconName::Close)
-                        .tooltip("Reset to context default namespace")
-                        .accessibility_label("Reset to context default namespace")
-                        .disabled(no_context || scope_locked)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.set_namespace(None, window, cx);
-                        })),
-                )
-            })
+            .when(
+                self.namespace_override.is_some() || self.all_namespaces,
+                |bar| {
+                    bar.child(
+                        Button::new("reset-namespace")
+                            .ghost()
+                            .h_7()
+                            .w_7()
+                            .icon(IconName::Close)
+                            .tooltip("Reset to context default namespace")
+                            .accessibility_label("Reset to context default namespace")
+                            .disabled(no_context || scope_locked)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.set_namespace(None, window, cx);
+                            })),
+                    )
+                },
+            )
             .child(
                 Button::new("toggle-custom-namespace")
                     .ghost()

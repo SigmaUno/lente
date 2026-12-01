@@ -22,13 +22,13 @@ const MAX_SCROLLBACK: usize = 2_000;
 const MAX_RENDERED_HISTORY: usize = 600;
 
 #[derive(Clone, Copy, Debug)]
-struct GridDimensions {
+pub(crate) struct GridDimensions {
     columns: usize,
     screen_lines: usize,
 }
 
 impl GridDimensions {
-    fn new(cols: u16, rows: u16) -> Self {
+    pub(crate) fn new(cols: u16, rows: u16) -> Self {
         Self {
             columns: (cols as usize).max(2),
             screen_lines: (rows as usize).max(1),
@@ -184,6 +184,15 @@ impl TerminalPalette {
     }
 }
 
+pub(crate) fn hsla_to_rgb(color: Hsla) -> Rgb {
+    let rgba = color.to_rgb();
+    Rgb {
+        r: (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        g: (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        b: (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+    }
+}
+
 fn rgb_u8_to_hsla(r: u8, g: u8, b: u8) -> Hsla {
     rgb(((r as u32) << 16) | ((g as u32) << 8) | (b as u32)).into()
 }
@@ -302,83 +311,98 @@ impl TerminalEmulator {
         palette: &TerminalPalette,
         show_cursor: bool,
     ) -> Vec<TerminalRow> {
-        let grid = self.term.grid();
-        let cols = grid.columns();
-        let screen_lines = grid.screen_lines();
-        let alt_screen = self.alt_screen();
-        let cursor_point = grid.cursor.point;
-        let cursor_visible = show_cursor && self.term.mode().contains(TermMode::SHOW_CURSOR);
-
-        let history = if alt_screen {
-            0
-        } else {
-            grid.history_size().min(MAX_RENDERED_HISTORY)
-        };
-
-        let start_line = -(history as i32);
-        let end_line = screen_lines as i32;
-
-        // Trim trailing empty screen lines below the cursor when not in alt-screen
-        // so normal shell sessions stay compact and scroll naturally to the prompt.
-        let mut last_non_empty = if alt_screen {
-            end_line - 1
-        } else {
-            cursor_point.line.0
-        };
-        if !alt_screen {
-            for line_idx in (start_line..end_line).rev() {
-                if line_idx <= last_non_empty {
-                    break;
-                }
-                if !row_is_blank(&grid[Line(line_idx)], cols) {
-                    last_non_empty = line_idx;
-                    break;
-                }
-            }
-        }
-
-        let mut rows = Vec::with_capacity((last_non_empty - start_line + 1).max(0) as usize);
-        for line_idx in start_line..=last_non_empty {
-            let line = Line(line_idx);
-            let grid_row = &grid[line];
-            let cursor_col = if cursor_visible && cursor_point.line == line {
-                Some(cursor_point.column.0)
-            } else {
-                None
-            };
-            rows.push(extract_styled_row(grid_row, cols, palette, cursor_col));
-        }
-        rows
+        snapshot_term_rows(&self.term, palette, show_cursor)
     }
 
     /// Plain text representation of history + active screen for clipboard copy.
     pub(crate) fn extract_plain_text(&self) -> String {
-        let grid = self.term.grid();
-        let cols = grid.columns();
-        let screen_lines = grid.screen_lines();
-        let history = if self.alt_screen() {
-            0
-        } else {
-            grid.history_size()
-        };
-        let mut lines = Vec::with_capacity(history + screen_lines);
-        for line_idx in -(history as i32)..(screen_lines as i32) {
-            let row = &grid[Line(line_idx)];
-            let mut text = String::new();
-            for col in 0..cols {
-                let cell = &row[Column(col)];
-                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                    continue;
-                }
-                text.push(cell.c);
-            }
-            lines.push(text.trim_end().to_owned());
-        }
-        while lines.last().is_some_and(|line| line.is_empty()) {
-            lines.pop();
-        }
-        lines.join("\n")
+        extract_term_plain_text(&self.term)
     }
+}
+
+/// Snapshot visible rows (plus bounded scrollback when not in alt-screen)
+/// from any `alacritty_terminal::Term<T>` into run-length coalesced styled spans.
+pub(crate) fn snapshot_term_rows<T>(
+    term: &Term<T>,
+    palette: &TerminalPalette,
+    show_cursor: bool,
+) -> Vec<TerminalRow> {
+    let grid = term.grid();
+    let cols = grid.columns();
+    let screen_lines = grid.screen_lines();
+    let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
+    let cursor_point = grid.cursor.point;
+    let cursor_visible = show_cursor && term.mode().contains(TermMode::SHOW_CURSOR);
+
+    let history = if alt_screen {
+        0
+    } else {
+        grid.history_size().min(MAX_RENDERED_HISTORY)
+    };
+
+    let start_line = -(history as i32);
+    let end_line = screen_lines as i32;
+
+    // Trim trailing empty screen lines below the cursor when not in alt-screen
+    // so normal shell sessions stay compact and scroll naturally to the prompt.
+    let mut last_non_empty = if alt_screen {
+        end_line - 1
+    } else {
+        cursor_point.line.0
+    };
+    if !alt_screen {
+        for line_idx in (start_line..end_line).rev() {
+            if line_idx <= last_non_empty {
+                break;
+            }
+            if !row_is_blank(&grid[Line(line_idx)], cols) {
+                last_non_empty = line_idx;
+                break;
+            }
+        }
+    }
+
+    let mut rows = Vec::with_capacity((last_non_empty - start_line + 1).max(0) as usize);
+    for line_idx in start_line..=last_non_empty {
+        let line = Line(line_idx);
+        let grid_row = &grid[line];
+        let cursor_col = if cursor_visible && cursor_point.line == line {
+            Some(cursor_point.column.0)
+        } else {
+            None
+        };
+        rows.push(extract_styled_row(grid_row, cols, palette, cursor_col));
+    }
+    rows
+}
+
+/// Plain text representation of history + active screen from any `Term<T>`.
+pub(crate) fn extract_term_plain_text<T>(term: &Term<T>) -> String {
+    let grid = term.grid();
+    let cols = grid.columns();
+    let screen_lines = grid.screen_lines();
+    let history = if term.mode().contains(TermMode::ALT_SCREEN) {
+        0
+    } else {
+        grid.history_size()
+    };
+    let mut lines = Vec::with_capacity(history + screen_lines);
+    for line_idx in -(history as i32)..(screen_lines as i32) {
+        let row = &grid[Line(line_idx)];
+        let mut text = String::new();
+        for col in 0..cols {
+            let cell = &row[Column(col)];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            text.push(cell.c);
+        }
+        lines.push(text.trim_end().to_owned());
+    }
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
 }
 
 fn row_is_blank(row: &alacritty_terminal::grid::Row<Cell>, cols: usize) -> bool {
@@ -475,8 +499,23 @@ pub(crate) fn key_down_to_vt_bytes(event: &KeyDownEvent, app_cursor: bool) -> Op
         return None;
     }
 
+    // Reserve Ctrl+Shift+{C,V,P} for terminal copy/paste and command palette.
+    if ks.modifiers.control && ks.modifiers.shift && !ks.modifiers.alt {
+        let key = ks.key.as_str();
+        if matches!(key, "c" | "C" | "v" | "V" | "p" | "P") {
+            return None;
+        }
+    }
+
     if ks.modifiers.control && !ks.modifiers.alt {
         let key = ks.key.as_str();
+        match key {
+            "up" => return Some(b"\x1b[1;5A".to_vec()),
+            "down" => return Some(b"\x1b[1;5B".to_vec()),
+            "right" => return Some(b"\x1b[1;5C".to_vec()),
+            "left" => return Some(b"\x1b[1;5D".to_vec()),
+            _ => {}
+        }
         if key.len() == 1 {
             let byte = key.as_bytes()[0].to_ascii_lowercase();
             if byte.is_ascii_lowercase() {
@@ -494,9 +533,19 @@ pub(crate) fn key_down_to_vt_bytes(event: &KeyDownEvent, app_cursor: bool) -> Op
         }
     }
 
+    if ks.modifiers.alt && !ks.modifiers.control {
+        match ks.key.as_str() {
+            "left" => return Some(b"\x1b[1;3D".to_vec()),
+            "right" => return Some(b"\x1b[1;3C".to_vec()),
+            "backspace" => return Some(b"\x1b\x7f".to_vec()),
+            "enter" => return Some(b"\x1b\r".to_vec()),
+            _ => {}
+        }
+    }
+
     let csi_prefix = if app_cursor { "\x1bO" } else { "\x1b[" };
     let mapped: Option<&[u8]> = match ks.key.as_str() {
-        "enter" => Some(b"\r"),
+        "enter" => Some(if ks.modifiers.shift { b"\x1b\r" } else { b"\r" }),
         "backspace" => Some(b"\x7f"),
         "tab" => Some(if ks.modifiers.shift { b"\x1b[Z" } else { b"\t" }),
         "escape" => Some(b"\x1b"),
@@ -530,6 +579,19 @@ pub(crate) fn key_down_to_vt_bytes(event: &KeyDownEvent, app_cursor: bool) -> Op
     }
 
     None
+}
+
+/// Encode clipboard text for pasting into a terminal, honoring bracketed paste mode.
+pub(crate) fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    if bracketed {
+        let mut out = Vec::with_capacity(text.len() + 12);
+        out.extend_from_slice(b"\x1b[200~");
+        out.extend_from_slice(text.as_bytes());
+        out.extend_from_slice(b"\x1b[201~");
+        out
+    } else {
+        text.as_bytes().to_vec()
+    }
 }
 
 /// Render a snapshot of `TerminalRow`s into GPUI elements.

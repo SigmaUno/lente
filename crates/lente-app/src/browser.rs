@@ -26,11 +26,12 @@ use lente_kube::{
     event_watch::watch_events,
     generic_resources::GenericObjectSummary,
     kubeconfig::{KubeconfigInputError, TrustedKubeconfig},
-    pod_watch::watch_pods_from_config,
+    pod_watch::{watch_pods_all_namespaces_from_config, watch_pods_from_config},
     resource_metrics::{MetricsError, ResourceMetric},
     resource_watch::{
-        ResourceWatchState, ResourceWatchStatus, watch_deployments, watch_helm_revisions,
-        watch_namespaces, watch_nodes, watch_secret_metadata, watch_services,
+        ResourceWatchState, ResourceWatchStatus, watch_deployments,
+        watch_deployments_all_namespaces, watch_helm_revisions, watch_namespaces, watch_nodes,
+        watch_secret_metadata, watch_services, watch_services_all_namespaces,
     },
     resources::{ResourceListError, ServiceSummary, list_events, list_events_all_namespaces},
     session::KubeSession,
@@ -77,7 +78,7 @@ use csv_export::CsvExport;
 use deployment_panel::{DeploymentPanel, DeploymentTarget};
 use dock::{DockResizeDrag, WorkbenchDock};
 use events_refresh::EventsRefresh;
-use generic_browser::GenericBrowser;
+use generic_browser::{FilterNamespaceEvent, GenericBrowser};
 use helm_view::HelmView;
 use hotbar::{
     ContextHotbar,
@@ -97,6 +98,7 @@ use table_sort::{SortDirection, TableSort};
 
 const NAMESPACE_ERROR: &str =
     "Use up to 63 lowercase letters, digits, or hyphens. Start and end with a letter or digit.";
+pub(super) const ALL_NAMESPACES_OPTION: &str = "All namespaces";
 
 enum BrowserView {
     LoadingConfig,
@@ -270,6 +272,7 @@ pub(crate) struct Browser {
     credentials: CredentialApproval,
     context: Option<String>,
     workspaces: ContextWorkspaces,
+    all_namespaces: bool,
     namespace_override: Option<String>,
     effective_namespace: Option<String>,
     invalid_namespace: bool,
@@ -292,6 +295,7 @@ pub(crate) struct Browser {
     service: Option<Entity<ServicePanel>>,
     generic: Option<Entity<GenericBrowser>>,
     _generic_pod_opened: Option<Subscription>,
+    _generic_namespace_filtered: Option<Subscription>,
     pod: Option<Entity<PodPanel>>,
     pod_delete_events: Option<Subscription>,
     request: Option<Task<()>>,
@@ -364,7 +368,7 @@ impl Browser {
             crd_discovery_task: None,
             active_crd: None,
             open_tabs: Vec::new(),
-            dock: WorkbenchDock::default(),
+            dock: WorkbenchDock::new(window, cx),
             contexts,
             namespace_picker,
             available_namespaces: Vec::new(),
@@ -385,6 +389,7 @@ impl Browser {
             credentials: CredentialApproval::default(),
             context: None,
             workspaces: ContextWorkspaces::default(),
+            all_namespaces: false,
             namespace_override: None,
             effective_namespace: None,
             invalid_namespace: false,
@@ -407,6 +412,7 @@ impl Browser {
             service: None,
             generic: None,
             _generic_pod_opened: None,
+            _generic_namespace_filtered: None,
             pod: None,
             pod_delete_events: None,
             request: None,
@@ -473,10 +479,17 @@ impl Browser {
             |this, source, SelectEvent::Confirm(chosen), window, cx| {
                 if this.namespace_picker.entity_id() == source.entity_id()
                     && let Some(name) = chosen.as_deref()
-                    && namespace_override(name) == Ok(Some(name))
-                    && this.effective_namespace.as_deref() != Some(name)
                 {
-                    this.set_namespace(Some(name), window, cx);
+                    if name == ALL_NAMESPACES_OPTION {
+                        if !this.all_namespaces {
+                            this.set_all_namespaces(true, window, cx);
+                        }
+                    } else if namespace_override(name) == Ok(Some(name))
+                        && (this.all_namespaces
+                            || this.effective_namespace.as_deref() != Some(name))
+                    {
+                        this.set_namespace(Some(name), window, cx);
+                    }
                 }
             },
         );
@@ -595,10 +608,13 @@ impl Browser {
             self.namespace_override.as_deref(),
             self.effective_namespace.as_deref(),
         );
-        let active = self
-            .namespace_override
-            .clone()
-            .or_else(|| self.effective_namespace.clone());
+        let active = if self.all_namespaces {
+            Some(ALL_NAMESPACES_OPTION.to_owned())
+        } else {
+            self.namespace_override
+                .clone()
+                .or_else(|| self.effective_namespace.clone())
+        };
         self.namespace_picker.update(cx, |picker, cx| {
             picker.set_items(SearchableVec::from(options), window, cx);
             if let Some(active) = active {
@@ -960,6 +976,37 @@ impl Browser {
         self.set_namespace(namespace, window, cx);
     }
 
+    fn set_all_namespaces(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mutation_scope_locked(cx) {
+            return;
+        }
+        if self.all_namespaces == all {
+            return;
+        }
+        self.invalid_namespace = false;
+        self.clear_scope_data();
+        self.all_namespaces = all;
+        if all {
+            self.event_scope = EventScope::AllNamespaces;
+        } else {
+            self.event_scope = EventScope::ActiveNamespace;
+        }
+        self.namespace_picker_dirty = true;
+        self.custom_namespace_open = false;
+        self.namespace_input.update(cx, |input, cx| {
+            input.set_value(
+                if all {
+                    ""
+                } else {
+                    self.namespace_override.as_deref().unwrap_or_default()
+                },
+                window,
+                cx,
+            )
+        });
+        self.load_resources(false, cx);
+    }
+
     fn set_namespace(
         &mut self,
         namespace: Option<&str>,
@@ -973,9 +1020,11 @@ impl Browser {
         self.namespace_input.update(cx, |input, cx| {
             input.set_value(namespace.unwrap_or_default(), window, cx)
         });
-        let scope_changed = self.namespace_override.as_deref() != namespace;
+        let scope_changed = self.all_namespaces || self.namespace_override.as_deref() != namespace;
         if scope_changed {
             self.clear_scope_data();
+            self.all_namespaces = false;
+            self.event_scope = EventScope::ActiveNamespace;
             self.namespace_override = namespace.map(str::to_owned);
             self.effective_namespace
                 .clone_from(&self.namespace_override);
@@ -1090,7 +1139,12 @@ impl Browser {
             self.view = BrowserView::LoadingResources;
         }
         let kind = self.kind;
-        let event_scope = self.event_scope;
+        let all_namespaces = self.all_namespaces;
+        let event_scope = if all_namespaces {
+            EventScope::AllNamespaces
+        } else {
+            self.event_scope
+        };
         let session = self.credentials.session().filter(|session| {
             let scope = session.scope();
             scope.context == context
@@ -1104,7 +1158,13 @@ impl Browser {
             self.set_effective_namespace(namespace.clone(), cx);
             if kind == ResourceKind::Pods {
                 self.watch_pods(
-                    move |updates| async move { session.watch_pods(updates).await },
+                    move |updates| async move {
+                        if all_namespaces {
+                            session.watch_pods_all_namespaces(updates).await
+                        } else {
+                            session.watch_pods(updates).await
+                        }
+                    },
                     cx,
                 );
                 return;
@@ -1114,6 +1174,7 @@ impl Browser {
                     kind,
                     context,
                     namespace,
+                    all_namespaces,
                     restart_watch,
                     WatchSource::Session(session),
                     cx,
@@ -1198,7 +1259,16 @@ impl Browser {
                 let _ = this.update(cx, |this, cx| {
                     if this.resource_revision == resource_revision {
                         this.set_effective_namespace(namespace, cx);
-                        this.watch_pods(move |updates| watch_pods_from_config(config, updates), cx);
+                        this.watch_pods(
+                            move |updates| async move {
+                                if all_namespaces {
+                                    watch_pods_all_namespaces_from_config(config, updates).await
+                                } else {
+                                    watch_pods_from_config(config, updates).await
+                                }
+                            },
+                            cx,
+                        );
                     }
                 });
                 return;
@@ -1211,6 +1281,7 @@ impl Browser {
                             kind,
                             context,
                             namespace,
+                            all_namespaces,
                             restart_watch,
                             WatchSource::Config(Box::new(config)),
                             cx,
@@ -1312,26 +1383,37 @@ impl Browser {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_cached_watch(
         &mut self,
         kind: ResourceKind,
         context: String,
         namespace: String,
+        all_namespaces: bool,
         restart: bool,
         source: WatchSource,
         cx: &mut Context<Self>,
     ) {
         match kind {
             ResourceKind::Deployments => {
-                let key =
-                    WatchScopeKey::namespaced(context, namespace, WatchedResource::Deployments);
+                let key = if all_namespaces {
+                    WatchScopeKey::all_namespaces(context, WatchedResource::Deployments)
+                } else {
+                    WatchScopeKey::namespaced(context, namespace, WatchedResource::Deployments)
+                };
                 self.subscribe_cached_watch(
                     key,
                     restart,
                     move |tx| async move {
-                        match source {
-                            WatchSource::Session(s) => s.watch_deployments(tx).await,
-                            WatchSource::Config(c) => watch_deployments(*c, tx).await,
+                        match (all_namespaces, source) {
+                            (true, WatchSource::Session(s)) => {
+                                s.watch_deployments_all_namespaces(tx).await
+                            }
+                            (true, WatchSource::Config(c)) => {
+                                watch_deployments_all_namespaces(*c, tx).await
+                            }
+                            (false, WatchSource::Session(s)) => s.watch_deployments(tx).await,
+                            (false, WatchSource::Config(c)) => watch_deployments(*c, tx).await,
                         }
                     },
                     |items| BrowserView::Ready(Resources::Deployments(items.to_vec())),
@@ -1339,14 +1421,24 @@ impl Browser {
                 );
             }
             ResourceKind::Services => {
-                let key = WatchScopeKey::namespaced(context, namespace, WatchedResource::Services);
+                let key = if all_namespaces {
+                    WatchScopeKey::all_namespaces(context, WatchedResource::Services)
+                } else {
+                    WatchScopeKey::namespaced(context, namespace, WatchedResource::Services)
+                };
                 self.subscribe_cached_watch(
                     key,
                     restart,
                     move |tx| async move {
-                        match source {
-                            WatchSource::Session(s) => s.watch_services(tx).await,
-                            WatchSource::Config(c) => watch_services(*c, tx).await,
+                        match (all_namespaces, source) {
+                            (true, WatchSource::Session(s)) => {
+                                s.watch_services_all_namespaces(tx).await
+                            }
+                            (true, WatchSource::Config(c)) => {
+                                watch_services_all_namespaces(*c, tx).await
+                            }
+                            (false, WatchSource::Session(s)) => s.watch_services(tx).await,
+                            (false, WatchSource::Config(c)) => watch_services(*c, tx).await,
                         }
                     },
                     |items| BrowserView::Ready(Resources::Services(items.to_vec())),
@@ -1496,17 +1588,21 @@ impl Browser {
     }
 
     fn read_access(&self) -> Option<ReadAccess> {
+        let namespace = self.effective_namespace.as_deref()?;
+        self.read_access_for_namespace(namespace)
+    }
+
+    fn read_access_for_namespace(&self, namespace: &str) -> Option<ReadAccess> {
         let context = self.context.as_ref()?;
-        let namespace = self.effective_namespace.as_ref()?;
         if let Some(session) = self.credentials.session() {
             let scope = session.scope();
-            return (scope.context == context && scope.namespace == namespace)
+            return (scope.context == *context && scope.namespace == namespace)
                 .then(|| ReadAccess::Approved(session.clone()));
         }
         Some(ReadAccess::Static {
             kubeconfig: self.kubeconfig()?,
             context: context.clone(),
-            namespace: namespace.clone(),
+            namespace: namespace.to_owned(),
         })
     }
 
@@ -1514,27 +1610,45 @@ impl Browser {
         scroll_table(&self.list_scroll, &self.list_focus, event, window, cx);
     }
 
-    fn open_pod(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_pod(
+        &mut self,
+        name: &str,
+        namespace: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let BrowserView::Ready(Resources::Pods(watch)) = &self.view else {
             return;
         };
-        let Some(pod) = watch
-            .snapshot()
-            .and_then(|pods| pods.iter().find(|pod| pod.name == name))
-        else {
+        let Some(pod) = watch.snapshot().and_then(|pods| {
+            pods.iter()
+                .find(|pod| pod.name == name && namespace.is_none_or(|ns| pod.namespace == ns))
+        }) else {
             return;
         };
-        self.inspect_pod(
+        let target_ns = pod.namespace.clone();
+        self.inspect_pod_in_namespace(
             PodTarget {
                 name: name.into(),
                 expected_uid: pod.uid.clone(),
             },
+            Some(&target_ns),
             window,
             cx,
         );
     }
 
     fn inspect_pod(&mut self, target: PodTarget, window: &mut Window, cx: &mut Context<Self>) {
+        self.inspect_pod_in_namespace(target, None, window, cx);
+    }
+
+    fn inspect_pod_in_namespace(
+        &mut self,
+        target: PodTarget,
+        namespace: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.pod_delete_locked(cx) {
             return;
         }
@@ -1545,7 +1659,10 @@ impl Browser {
         {
             return;
         }
-        let Some(access) = self.read_access() else {
+        let Some(access) = namespace
+            .and_then(|ns| self.read_access_for_namespace(ns))
+            .or_else(|| self.read_access())
+        else {
             return;
         };
         self.clear_pod(cx);
@@ -1605,6 +1722,7 @@ impl Browser {
     fn clear_generic(&mut self, cx: &mut Context<Self>) {
         if let Some(generic) = self.generic.take() {
             self._generic_pod_opened = None;
+            self._generic_namespace_filtered = None;
             generic.update(cx, |generic, cx| generic.cancel(cx));
         }
     }
@@ -1642,18 +1760,44 @@ impl Browser {
         cx.notify();
     }
 
-    fn open_deployment(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(&self.view, BrowserView::Ready(Resources::Deployments(items))
-            if items.iter().any(|item| item.name == name))
-        {
+    fn open_deployment(
+        &mut self,
+        name: &str,
+        namespace: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_ns = match &self.view {
+            BrowserView::Ready(Resources::Deployments(items)) => items
+                .iter()
+                .find(|item| item.name == name && namespace.is_none_or(|ns| item.namespace == ns))
+                .map(|item| item.namespace.clone()),
+            _ => None,
+        };
+        let Some(target_ns) = target_ns else {
             return;
-        }
-        self.inspect_deployment(DeploymentTarget::Named(name.into()), window, cx);
+        };
+        self.inspect_deployment_in_namespace(
+            DeploymentTarget::Named(name.into()),
+            Some(&target_ns),
+            window,
+            cx,
+        );
     }
 
     fn inspect_deployment(
         &mut self,
         target: DeploymentTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.inspect_deployment_in_namespace(target, None, window, cx);
+    }
+
+    fn inspect_deployment_in_namespace(
+        &mut self,
+        target: DeploymentTarget,
+        namespace: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1670,7 +1814,10 @@ impl Browser {
             }
             return;
         }
-        let Some(access) = self.read_access() else {
+        let Some(access) = namespace
+            .and_then(|ns| self.read_access_for_namespace(ns))
+            .or_else(|| self.read_access())
+        else {
             return;
         };
         self.clear_pod(cx);
@@ -1742,7 +1889,10 @@ impl Browser {
         {
             return;
         }
-        let Some(access) = self.read_access() else {
+        let Some(access) = self
+            .read_access_for_namespace(&selected.namespace)
+            .or_else(|| self.read_access())
+        else {
             return;
         };
         self.clear_pod(cx);
@@ -1760,30 +1910,47 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self._generic_pod_opened =
-            Some(
-                cx.subscribe_in(&generic, window, |this, source, pod, window, cx| {
-                    if matches!(
-                        this.view,
-                        BrowserView::Generic | BrowserView::Applications(_)
-                    ) && this
-                        .generic
-                        .as_ref()
-                        .is_some_and(|active| active.entity_id() == source.entity_id())
-                        && this.effective_namespace.as_deref() == Some(pod.namespace.as_str())
-                        && let Some(uid) = &pod.uid
-                    {
-                        this.inspect_pod(
-                            PodTarget {
-                                name: pod.name.clone(),
-                                expected_uid: Some(uid.clone()),
-                            },
-                            window,
-                            cx,
-                        );
-                    }
-                }),
-            );
+        self._generic_pod_opened = Some(cx.subscribe_in(
+            &generic,
+            window,
+            |this, source, pod: &lente_kube::pods::PodSummary, window, cx| {
+                if matches!(
+                    this.view,
+                    BrowserView::Generic | BrowserView::Applications(_)
+                ) && this
+                    .generic
+                    .as_ref()
+                    .is_some_and(|active| active.entity_id() == source.entity_id())
+                    && (this.all_namespaces
+                        || this.effective_namespace.as_deref() == Some(pod.namespace.as_str()))
+                    && let Some(uid) = &pod.uid
+                {
+                    this.inspect_pod_in_namespace(
+                        PodTarget {
+                            name: pod.name.clone(),
+                            expected_uid: Some(uid.clone()),
+                        },
+                        Some(&pod.namespace),
+                        window,
+                        cx,
+                    );
+                }
+            },
+        ));
+        self._generic_namespace_filtered = Some(cx.subscribe_in(
+            &generic,
+            window,
+            |this, source, FilterNamespaceEvent(ns), window, cx| {
+                if this
+                    .generic
+                    .as_ref()
+                    .is_some_and(|active| active.entity_id() == source.entity_id())
+                    && namespace_override(ns) == Ok(Some(ns.as_str()))
+                {
+                    this.set_namespace(Some(ns), window, cx);
+                }
+            },
+        ));
         self.generic = Some(generic);
     }
 }
@@ -1801,8 +1968,17 @@ impl Render for Browser {
             let runtime = self.runtime.handle().clone();
             let pinned = self.kind.pinned_resource();
             let active_crd = self.active_crd.clone();
+            let all_namespaces = self.all_namespaces;
             let generic = cx.new(|cx| {
-                let mut g = GenericBrowser::new(access, namespace, pinned, runtime, window, cx);
+                let mut g = GenericBrowser::new(
+                    access,
+                    namespace,
+                    all_namespaces,
+                    pinned,
+                    runtime,
+                    window,
+                    cx,
+                );
                 if pinned.is_none()
                     && let Some(crd) = active_crd
                 {
@@ -2633,7 +2809,10 @@ fn build_namespace_options(
     }
     names.sort();
     names.dedup();
-    names
+    let mut out = Vec::with_capacity(names.len() + 1);
+    out.push(ALL_NAMESPACES_OPTION.to_owned());
+    out.extend(names);
+    out
 }
 
 fn namespace_override(value: &str) -> Result<Option<&str>, ()> {
@@ -2959,11 +3138,11 @@ users:
         ];
         assert_eq!(
             build_namespace_options(&available, Some("staging"), Some("default")),
-            ["default", "kube-system", "staging"]
+            ["All namespaces", "default", "kube-system", "staging"]
         );
         assert_eq!(
             build_namespace_options(&[], None, Some("team-a")),
-            ["team-a"]
+            ["All namespaces", "team-a"]
         );
     }
 

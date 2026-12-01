@@ -409,6 +409,7 @@ mod tests {
             cluster_ip: None,
             external_name: None,
             ports: vec![],
+            ..Default::default()
         };
         assert!(same_service(&original, &original));
         let mut changed = original.clone();

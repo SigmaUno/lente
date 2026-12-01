@@ -99,7 +99,13 @@ pub(crate) async fn list_with_client(client: &Client) -> Result<Vec<PodSummary>,
 }
 
 pub(crate) async fn fetch_snapshot(client: &Client) -> Result<ObjectList<Pod>, PodListError> {
-    let namespace = client.default_namespace();
+    fetch_snapshot_scoped(client, Some(client.default_namespace())).await
+}
+
+pub(crate) async fn fetch_snapshot_scoped(
+    client: &Client,
+    namespace: Option<&str>,
+) -> Result<ObjectList<Pod>, PodListError> {
     let mut params = ListParams::default().limit(MAX_PODS);
     let mut resource_version: Option<Option<String>> = None;
     let mut tokens = HashSet::new();
@@ -107,7 +113,7 @@ pub(crate) async fn fetch_snapshot(client: &Client) -> Result<ObjectList<Pod>, P
     let mut combined: Option<ObjectList<Pod>> = None;
 
     for _ in 0..MAX_PAGES {
-        let request = Request::new(Pod::url_path(&(), Some(namespace)))
+        let request = Request::new(Pod::url_path(&(), namespace))
             .list(&params)
             .map_err(|_| PodListError::InvalidNamespace)?;
 

@@ -39,6 +39,7 @@ impl DeploymentTarget {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum DetailState {
     Loading,
     Failed(String),

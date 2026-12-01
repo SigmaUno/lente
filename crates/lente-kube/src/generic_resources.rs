@@ -23,9 +23,15 @@ use crate::{
 pub mod columns;
 mod watch;
 
-pub use columns::{ObjectDisplayMeta, column_specs, extract_display_meta, object_display_key};
-pub(crate) use watch::watch_with_client;
-pub use watch::{ObjectWatchError, ObjectWatchState, ObjectWatchStatus, watch_objects};
+pub use columns::{
+    ObjectDisplayMeta, column_specs, extract_display_meta, format_age_from_rfc3339,
+    object_display_key,
+};
+pub use watch::{
+    ObjectWatchError, ObjectWatchState, ObjectWatchStatus, watch_objects,
+    watch_objects_all_namespaces,
+};
+pub(crate) use watch::{watch_all_namespaces_with_client, watch_with_client};
 
 const MAX_PAGES: usize = 10;
 const MAX_TOTAL_ITEMS: usize = 2_000;
@@ -107,6 +113,19 @@ pub async fn list_objects_with_display(
     list_with_display(&client(config)?, resource).await
 }
 
+pub async fn list_objects_all_namespaces_with_display(
+    config: Config,
+    resource: &DiscoveredResource,
+) -> Result<
+    (
+        Vec<GenericObjectSummary>,
+        HashMap<String, ObjectDisplayMeta>,
+    ),
+    GenericResourceError,
+> {
+    list_all_namespaces_with_display(&client(config)?, resource).await
+}
+
 pub async fn get_object_yaml(
     config: Config,
     resource: &DiscoveredResource,
@@ -146,7 +165,7 @@ pub(crate) async fn list(
     client: &Client,
     resource: &DiscoveredResource,
 ) -> Result<Vec<GenericObjectSummary>, GenericResourceError> {
-    list_snapshot(client, resource)
+    list_snapshot(client, resource, false)
         .await
         .map(|snapshot| snapshot.objects)
 }
@@ -161,7 +180,22 @@ pub(crate) async fn list_with_display(
     ),
     GenericResourceError,
 > {
-    list_snapshot(client, resource)
+    list_snapshot(client, resource, false)
+        .await
+        .map(|snapshot| (snapshot.objects, snapshot.display))
+}
+
+pub(crate) async fn list_all_namespaces_with_display(
+    client: &Client,
+    resource: &DiscoveredResource,
+) -> Result<
+    (
+        Vec<GenericObjectSummary>,
+        HashMap<String, ObjectDisplayMeta>,
+    ),
+    GenericResourceError,
+> {
+    list_snapshot(client, resource, true)
         .await
         .map(|snapshot| (snapshot.objects, snapshot.display))
 }
@@ -176,8 +210,10 @@ struct ListSnapshot {
 async fn list_snapshot(
     client: &Client,
     resource: &DiscoveredResource,
+    all_namespaces: bool,
 ) -> Result<ListSnapshot, GenericResourceError> {
-    let (collection, namespace) = collection(client, resource, verbs::LIST)?;
+    let (collection, namespace) = collection_scoped(client, resource, verbs::LIST, all_namespaces)?;
+    let any_namespace = all_namespaces && matches!(resource.scope, Scope::Namespaced);
     let api = &resource.api;
     let standard_kind = format!("{}List", api.kind);
     let mut params = ListParams::default().limit(MAX_ITEMS);
@@ -240,7 +276,7 @@ async fn list_snapshot(
         for raw_item in snapshot.items {
             let item = ObjectIdentity::deserialize(&raw_item)
                 .map_err(|_| GenericResourceError::InvalidResponse)?;
-            let object = summarize(item, api, namespace, typed_list)?;
+            let object = summarize_scoped(item, api, namespace, any_namespace, typed_list)?;
             metadata_bytes += object.metadata_bytes();
             if metadata_bytes > MAX_METADATA_BYTES {
                 return Err(GenericResourceError::IncompleteList);
@@ -251,8 +287,13 @@ async fn list_snapshot(
         }
 
         let Some(token) = token else {
-            objects.sort_unstable_by(|left, right| left.name.cmp(&right.name));
-            if objects.windows(2).any(|pair| pair[0].name == pair[1].name) {
+            objects.sort_unstable_by(|left, right| {
+                (&left.namespace, &left.name).cmp(&(&right.namespace, &right.name))
+            });
+            if objects
+                .windows(2)
+                .any(|pair| pair[0].namespace == pair[1].namespace && pair[0].name == pair[1].name)
+            {
                 return Err(GenericResourceError::InvalidResponse);
             }
             return Ok(ListSnapshot {
@@ -281,7 +322,7 @@ pub(crate) async fn get_manifest(
     resource: &DiscoveredResource,
     selected: &GenericObjectSummary,
 ) -> Result<Value, GenericResourceError> {
-    let (collection, namespace) = collection(client, resource, verbs::GET)?;
+    let (collection, namespace) = collection_scoped(client, resource, verbs::GET, false)?;
     if selected.namespace.as_deref() != namespace
         || !valid_name(&selected.name)
         || !valid_uid(selected.uid.as_deref())
@@ -297,16 +338,35 @@ pub(crate) async fn get_manifest(
     }
     let identity = ObjectIdentity::deserialize(&manifest)
         .map_err(|_| GenericResourceError::InvalidResponse)?;
-    if summarize(identity, &resource.api, namespace, false)? != *selected {
+    if summarize_scoped(identity, &resource.api, namespace, false, false)? != *selected {
         return Err(GenericResourceError::InvalidResponse);
     }
     Ok(manifest)
 }
 
-fn collection<'a>(
+fn collection_scoped<'a>(
     client: &'a Client,
     resource: &DiscoveredResource,
     verb: &'static str,
+    all_namespaces: bool,
+) -> Result<(Request, Option<&'a str>), GenericResourceError> {
+    let namespace = match resource.scope {
+        Scope::Cluster => None,
+        Scope::Namespaced if all_namespaces => None,
+        Scope::Namespaced => {
+            let namespace = client.default_namespace();
+            validate_namespace(namespace)?;
+            Some(namespace)
+        }
+    };
+    collection_for_namespace(client, resource, verb, namespace)
+}
+
+fn collection_for_namespace<'a>(
+    _client: &Client,
+    resource: &DiscoveredResource,
+    verb: &'static str,
+    namespace: Option<&'a str>,
 ) -> Result<(Request, Option<&'a str>), GenericResourceError> {
     let api = &resource.api;
     if is_secret(api) {
@@ -329,24 +389,17 @@ fn collection<'a>(
     {
         return Err(GenericResourceError::InvalidDescriptor);
     }
-    let namespace = match resource.scope {
-        Scope::Cluster => None,
-        Scope::Namespaced => {
-            let namespace = client.default_namespace();
-            validate_namespace(namespace)?;
-            Some(namespace)
-        }
-    };
     Ok((
         Request::new(DynamicObject::url_path(api, namespace)),
         namespace,
     ))
 }
 
-fn summarize(
+fn summarize_scoped(
     item: ObjectIdentity,
     api: &ApiResource,
     namespace: Option<&str>,
+    any_namespace: bool,
     typed_list: bool,
 ) -> Result<GenericObjectSummary, GenericResourceError> {
     let ObjectIdentity {
@@ -364,7 +417,14 @@ fn summarize(
             .filter(|name| valid_name(name))
             .ok_or(GenericResourceError::InvalidResponse)?;
         let declared_namespace = metadata.namespace.filter(|ns| !ns.is_empty());
-        if declared_namespace.as_deref() == namespace && valid_uid(metadata.uid.as_deref()) {
+        let namespace_ok = if any_namespace {
+            declared_namespace
+                .as_deref()
+                .is_some_and(|ns| validate_namespace(ns).is_ok())
+        } else {
+            declared_namespace.as_deref() == namespace
+        };
+        if namespace_ok && valid_uid(metadata.uid.as_deref()) {
             return Ok(GenericObjectSummary {
                 name,
                 namespace: declared_namespace,

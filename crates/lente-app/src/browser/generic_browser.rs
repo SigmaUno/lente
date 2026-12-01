@@ -192,9 +192,14 @@ fn find_pinned_resource(
         .cloned()
 }
 
+pub(super) struct FilterNamespaceEvent(pub(super) String);
+
+impl EventEmitter<FilterNamespaceEvent> for GenericBrowser {}
+
 pub(super) struct GenericBrowser {
     access: ReadAccess,
     namespace: String,
+    all_namespaces: bool,
     application_workload: bool,
     pinned: Option<PinnedResource>,
     search_query: SharedString,
@@ -225,15 +230,17 @@ pub(super) struct GenericBrowser {
 }
 
 impl GenericBrowser {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         access: ReadAccess,
         namespace: String,
+        all_namespaces: bool,
         pinned: Option<PinnedResource>,
         runtime: Handle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut browser = Self::empty(access, namespace, runtime, window, cx);
+        let mut browser = Self::empty(access, namespace, all_namespaces, runtime, window, cx);
         browser.pinned = pinned;
         let source = browser.access.clone();
         let response = run_on_tokio(&browser.runtime, source.discover());
@@ -331,7 +338,7 @@ impl GenericBrowser {
         cx: &mut Context<Self>,
     ) -> Self {
         let namespace = access.namespace_name().into();
-        let mut browser = Self::empty(access, namespace, runtime, window, cx);
+        let mut browser = Self::empty(access, namespace, false, runtime, window, cx);
         browser.application_workload = true;
         if workloads::eligible(&resource, &object, &browser.namespace) {
             browser.resource = Some(resource);
@@ -353,6 +360,7 @@ impl GenericBrowser {
     fn empty(
         access: ReadAccess,
         namespace: String,
+        all_namespaces: bool,
         runtime: Handle,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -370,6 +378,7 @@ impl GenericBrowser {
         Self {
             access,
             namespace,
+            all_namespaces,
             application_workload: false,
             pinned: None,
             search_query: SharedString::default(),
@@ -456,11 +465,16 @@ impl GenericBrowser {
         let (updates, mut states) = watch::channel(ObjectWatchState::default());
         let access = self.access.clone();
         let watched = resource.clone();
+        let all_namespaces = self.all_namespaces;
         let response = run_on_tokio(
             &self.runtime,
             watch_with_restarts(updates, commands, move |updates| {
                 let (access, watched) = (access.clone(), watched.clone());
-                async move { access.watch_objects(&watched, updates).await }
+                async move {
+                    access
+                        .watch_objects(&watched, all_namespaces, updates)
+                        .await
+                }
             }),
         );
         self.work = Some(cx.spawn(async move |this, cx| {
@@ -503,14 +517,14 @@ impl GenericBrowser {
         let revision = self.objects.restart();
         let access = self.access.clone();
         let runtime = self.runtime.clone();
+        let all_namespaces = self.all_namespaces;
         let executor = cx.background_executor().clone();
         self.work = Some(cx.spawn(async move |this, cx| {
             loop {
                 let (access, resource) = (access.clone(), resource.clone());
-                let result = run_on_tokio(
-                    &runtime,
-                    async move { access.list_objects(&resource).await },
-                )
+                let result = run_on_tokio(&runtime, async move {
+                    access.list_objects(&resource, all_namespaces).await
+                })
                 .await
                 .unwrap_or_else(|_| {
                     Err(ListFailure {
@@ -694,12 +708,28 @@ impl GenericBrowser {
             let meta = self.objects.display.get(&display_key);
             let mut row = TableRow::new().child(name);
             if namespaced {
+                let ns = object.namespace.clone().unwrap_or_default();
+                let click_ns = ns.clone();
                 row = row.child(cell(
                     px(164.),
-                    div()
-                        .truncate()
-                        .text_color(tokens.accent)
-                        .child(object.namespace.clone().unwrap_or_default()),
+                    Button::new((
+                        ElementId::from(SharedString::from(format!(
+                            "generic-ns-{}-{}",
+                            ns, object.name
+                        ))),
+                        SharedString::from(object.uid.as_deref().unwrap_or_default()),
+                    ))
+                    .ghost()
+                    .h_6()
+                    .px_1()
+                    .justify_start()
+                    .accessibility_label(format!("Filter to namespace {ns}"))
+                    .child(div().truncate().text_color(tokens.accent).child(ns))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        if !click_ns.is_empty() {
+                            cx.emit(FilterNamespaceEvent(click_ns.clone()));
+                        }
+                    })),
                 ));
             }
             for (idx, (title, width)) in extra_specs.iter().enumerate() {
@@ -1260,6 +1290,7 @@ impl Render for GenericBrowser {
             .when_some(self.resource.as_ref(), |view, resource| {
                 let scope = match resource.scope {
                     Scope::Cluster => "Cluster scoped".into(),
+                    Scope::Namespaced if self.all_namespaces => "All namespaces".into(),
                     Scope::Namespaced => format!("Namespaced · {}", self.namespace),
                 };
                 let selected = self.selected.is_some();

@@ -11,7 +11,8 @@ use tokio::{sync::watch, time::Instant};
 use crate::{
     kubeconfig::ExecTrustError,
     pods::{
-        MAX_PODS_SNAPSHOT, PodListError, PodSummary, fetch_snapshot, pod_client, summarize_pod,
+        MAX_PODS_SNAPSHOT, PodListError, PodSummary, fetch_snapshot_scoped, pod_client,
+        summarize_pod,
     },
     resources::{dns_subdomain, validate_namespace},
     watch_stream::{self, MAX_BACKOFF, MIN_BACKOFF, OPEN_TIMEOUT, TransportError, WATCH_SECONDS},
@@ -112,6 +113,20 @@ pub async fn watch_pods_from_config(
     }
 }
 
+pub async fn watch_pods_all_namespaces_from_config(
+    config: Config,
+    updates: watch::Sender<PodWatchState>,
+) -> Result<(), PodWatchError> {
+    match pod_client(config) {
+        Ok(client) => watch_pods_all_namespaces(&client, updates).await,
+        Err(error) => {
+            let error = PodWatchError::Snapshot(error);
+            updates.send_modify(|state| state.status = PodWatchStatus::Failed(error));
+            Err(error)
+        }
+    }
+}
+
 /// Run one watch for the client's default namespace on Tokio. Create a fresh channel with
 /// `watch::channel(PodWatchState::default())` for each active scope and share its receiver.
 /// Each publication contains the entire latest snapshot, so subscribers may skip intermediate
@@ -121,10 +136,25 @@ pub async fn watch_pods(
     client: &Client,
     updates: watch::Sender<PodWatchState>,
 ) -> Result<(), PodWatchError> {
+    watch_pods_scoped(client, Some(client.default_namespace()), updates).await
+}
+
+pub async fn watch_pods_all_namespaces(
+    client: &Client,
+    updates: watch::Sender<PodWatchState>,
+) -> Result<(), PodWatchError> {
+    watch_pods_scoped(client, None, updates).await
+}
+
+async fn watch_pods_scoped(
+    client: &Client,
+    namespace: Option<&str>,
+    updates: watch::Sender<PodWatchState>,
+) -> Result<(), PodWatchError> {
     tokio::select! {
         biased;
         () = updates.closed() => Ok(()),
-        result = run(client, &updates) => {
+        result = run(client, namespace, &updates) => {
             if let Err(error) = result {
                 updates.send_modify(|state| state.status = PodWatchStatus::Failed(error));
             }
@@ -146,14 +176,24 @@ impl Cache {
     }
 }
 
-async fn run(client: &Client, updates: &watch::Sender<PodWatchState>) -> Result<(), PodWatchError> {
-    validate_namespace(client.default_namespace())
-        .map_err(|_| PodWatchError::Snapshot(PodListError::InvalidNamespace))?;
+fn pod_cache_key(summary: &PodSummary) -> String {
+    format!("{}/{}", summary.namespace, summary.name)
+}
+
+async fn run(
+    client: &Client,
+    namespace: Option<&str>,
+    updates: &watch::Sender<PodWatchState>,
+) -> Result<(), PodWatchError> {
+    if let Some(ns) = namespace {
+        validate_namespace(ns)
+            .map_err(|_| PodWatchError::Snapshot(PodListError::InvalidNamespace))?;
+    }
     let mut cache = Cache::default();
     let mut backoff = MIN_BACKOFF;
     loop {
         let started = Instant::now();
-        let error = watch_once(client, &mut cache, updates)
+        let error = watch_once(client, namespace, &mut cache, updates)
             .await
             .err()
             .unwrap_or(PodWatchError::Disconnected);
@@ -174,12 +214,12 @@ async fn run(client: &Client, updates: &watch::Sender<PodWatchState>) -> Result<
 
 async fn watch_once(
     client: &Client,
+    namespace: Option<&str>,
     cache: &mut Cache,
     updates: &watch::Sender<PodWatchState>,
 ) -> Result<(), PodWatchError> {
-    let namespace = client.default_namespace();
     if cache.version.is_none() {
-        let list = fetch_snapshot(client).await?;
+        let list = fetch_snapshot_scoped(client, namespace).await?;
         if list.types.kind != "PodList" || list.types.api_version != "v1" {
             return Err(PodWatchError::InvalidResponse);
         }
@@ -187,7 +227,8 @@ async fn watch_once(
         let mut pods = BTreeMap::new();
         for pod in list.items {
             let summary = checked_summary(pod, namespace)?;
-            if pods.insert(summary.name.clone(), summary).is_some() {
+            let key = pod_cache_key(&summary);
+            if pods.insert(key, summary).is_some() {
                 return Err(PodWatchError::InvalidResponse);
             }
         }
@@ -202,7 +243,7 @@ async fn watch_once(
         .version
         .as_deref()
         .ok_or(PodWatchError::InvalidResponse)?;
-    let request = Request::new(Pod::url_path(&(), Some(namespace)))
+    let request = Request::new(Pod::url_path(&(), namespace))
         .watch(&WatchParams::default().timeout(WATCH_SECONDS), version)
         .map_err(|_| PodWatchError::InvalidResponse)?;
     let response = watch_stream::open(client, request).await?;
@@ -218,7 +259,7 @@ async fn watch_once(
 
 fn apply_event(
     line: &[u8],
-    namespace: &str,
+    namespace: Option<&str>,
     cache: &mut Cache,
     updates: &watch::Sender<PodWatchState>,
 ) -> Result<(), PodWatchError> {
@@ -240,13 +281,14 @@ fn apply_event(
     };
     let version = checked_version(pod.metadata.resource_version.take())?;
     let summary = checked_summary(pod, namespace)?;
+    let key = pod_cache_key(&summary);
     let changed = if deleted {
-        cache.pods.remove(&summary.name).is_some()
-    } else if cache.pods.get(&summary.name) != Some(&summary) {
-        if cache.pods.len() >= MAX_PODS_SNAPSHOT && !cache.pods.contains_key(&summary.name) {
+        cache.pods.remove(&key).is_some()
+    } else if cache.pods.get(&key) != Some(&summary) {
+        if cache.pods.len() >= MAX_PODS_SNAPSHOT && !cache.pods.contains_key(&key) {
             return Err(PodWatchError::TooManyPods);
         }
-        cache.pods.insert(summary.name.clone(), summary);
+        cache.pods.insert(key, summary);
         true
     } else {
         false
@@ -258,13 +300,29 @@ fn apply_event(
     Ok(())
 }
 
-fn checked_summary(pod: Pod, namespace: &str) -> Result<PodSummary, PodWatchError> {
-    if pod.metadata.namespace.as_deref() != Some(namespace)
-        || pod
-            .metadata
-            .uid
-            .as_ref()
-            .is_some_and(|uid| uid.len() > MAX_UID_BYTES)
+fn checked_summary(
+    pod: Pod,
+    expected_namespace: Option<&str>,
+) -> Result<PodSummary, PodWatchError> {
+    let actual_ns = pod
+        .metadata
+        .namespace
+        .as_deref()
+        .filter(|ns| !ns.is_empty())
+        .ok_or(PodWatchError::InvalidResponse)?
+        .to_owned();
+    if let Some(expected) = expected_namespace {
+        if actual_ns != expected {
+            return Err(PodWatchError::InvalidResponse);
+        }
+    } else if validate_namespace(&actual_ns).is_err() {
+        return Err(PodWatchError::InvalidResponse);
+    }
+    if pod
+        .metadata
+        .uid
+        .as_ref()
+        .is_some_and(|uid| uid.len() > MAX_UID_BYTES)
         || pod
             .metadata
             .name
@@ -273,7 +331,7 @@ fn checked_summary(pod: Pod, namespace: &str) -> Result<PodSummary, PodWatchErro
     {
         return Err(PodWatchError::InvalidResponse);
     }
-    let mut summary = summarize_pod(pod, namespace)?;
+    let mut summary = summarize_pod(pod, &actual_ns)?;
     if summary.status.len() > MAX_STATUS_BYTES {
         summary.status =
             summary.status[..summary.status.floor_char_boundary(MAX_STATUS_BYTES)].into();
@@ -488,7 +546,10 @@ mod tests {
         let oversized = Body::from(vec![b'a'; MAX_EVENT_BYTES + 1]);
         assert!(matches!(
             watch_stream::read_events(oversized, |line| apply_event(
-                line, "team", &mut cache, &updates
+                line,
+                Some("team"),
+                &mut cache,
+                &updates
             ))
             .await,
             Err(PodWatchError::FrameTooLarge)
@@ -496,7 +557,7 @@ mod tests {
         assert!(matches!(
             apply_event(
                 br#"{"type":"ADDED","object":{"metadata":{"namespace":"other","name":"a","resourceVersion":"10"}}}"#,
-                "team",
+                Some("team"),
                 &mut cache,
                 &updates,
             ),
@@ -507,7 +568,7 @@ mod tests {
         for index in 0..MAX_PODS_SNAPSHOT {
             let name = format!("existing-{index}");
             cache.pods.insert(
-                name.clone(),
+                format!("team/{name}"),
                 PodSummary {
                     name,
                     uid: None,
@@ -520,7 +581,7 @@ mod tests {
         assert!(matches!(
             apply_event(
                 br#"{"type":"ADDED","object":{"metadata":{"namespace":"team","name":"extra","resourceVersion":"11"}}}"#,
-                "team",
+                Some("team"),
                 &mut cache,
                 &updates,
             ),

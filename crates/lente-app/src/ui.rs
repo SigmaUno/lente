@@ -4,6 +4,7 @@
 //! toast notifications, syntax-highlighted YAML, native Markdown, and a full
 //! `alacritty_terminal` VT100 emulator from the active Omarchy theme.
 
+pub(crate) mod local_pty;
 pub(crate) mod markdown;
 pub(crate) mod terminal;
 pub(crate) mod yaml;

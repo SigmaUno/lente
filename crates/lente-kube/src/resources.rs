@@ -40,16 +40,18 @@ pub(crate) fn validate_continue_token(token: &str, seen: &mut HashSet<String>) -
         && seen.insert(token.to_owned())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeploymentSummary {
     pub name: String,
     pub namespace: String,
     pub desired_replicas: i32,
     pub ready_replicas: i32,
     pub available_replicas: i32,
+    pub conditions: Vec<String>,
+    pub creation_timestamp: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServiceSummary {
     pub name: String,
     pub namespace: String,
@@ -57,6 +59,10 @@ pub struct ServiceSummary {
     pub service_type: String,
     pub cluster_ip: Option<String>,
     pub external_name: Option<String>,
+    pub external_ips: Vec<String>,
+    pub selector: Vec<(String, String)>,
+    pub creation_timestamp: Option<String>,
+    pub status: String,
     pub ports: Vec<ServicePortSummary>,
 }
 
@@ -182,12 +188,22 @@ pub(crate) async fn deployments(
 
 pub(crate) fn deployment_summary(item: Deployment) -> DeploymentSummary {
     let status = item.status.unwrap_or_default();
+    let conditions = status
+        .conditions
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|cond| cond.status == "True")
+        .map(|cond| cond.type_)
+        .collect();
+    let creation_timestamp = item.metadata.creation_timestamp.map(|ts| ts.0.to_string());
     DeploymentSummary {
         name: item.metadata.name.unwrap_or_default(),
         namespace: item.metadata.namespace.unwrap_or_default(),
         desired_replicas: item.spec.and_then(|spec| spec.replicas).unwrap_or(1),
         ready_replicas: status.ready_replicas.unwrap_or_default(),
         available_replicas: status.available_replicas.unwrap_or_default(),
+        conditions,
+        creation_timestamp,
     }
 }
 
@@ -205,13 +221,45 @@ pub(crate) async fn services_in_namespace(
 
 pub(crate) fn service_summary(item: Service) -> ServiceSummary {
     let spec = item.spec.unwrap_or_default();
+    let service_type = spec.type_.unwrap_or_else(|| "ClusterIP".into());
+    let mut external_ips: Vec<String> = spec.external_ips.unwrap_or_default();
+    if let Some(ingress) = item
+        .status
+        .and_then(|status| status.load_balancer)
+        .and_then(|lb| lb.ingress)
+    {
+        for entry in ingress {
+            if let Some(ip) = entry.ip.filter(|s| !s.is_empty()) {
+                if !external_ips.contains(&ip) {
+                    external_ips.push(ip);
+                }
+            } else if let Some(host) = entry.hostname.filter(|s| !s.is_empty())
+                && !external_ips.contains(&host)
+            {
+                external_ips.push(host);
+            }
+        }
+    }
+    let mut selector: Vec<(String, String)> =
+        spec.selector.unwrap_or_default().into_iter().collect();
+    selector.sort();
+    let status = if service_type == "LoadBalancer" && external_ips.is_empty() {
+        "Pending".into()
+    } else {
+        "Active".into()
+    };
+    let creation_timestamp = item.metadata.creation_timestamp.map(|ts| ts.0.to_string());
     ServiceSummary {
         name: item.metadata.name.unwrap_or_default(),
         namespace: item.metadata.namespace.unwrap_or_default(),
         uid: item.metadata.uid,
-        service_type: spec.type_.unwrap_or_else(|| "ClusterIP".into()),
+        service_type,
         cluster_ip: spec.cluster_ip.filter(|ip| !ip.is_empty()),
         external_name: spec.external_name,
+        external_ips,
+        selector,
+        creation_timestamp,
+        status,
         ports: spec
             .ports
             .unwrap_or_default()
@@ -1151,6 +1199,7 @@ mod tests {
                 desired_replicas: 3,
                 ready_replicas: 2,
                 available_replicas: 1,
+                ..Default::default()
             }
         );
 
@@ -1179,11 +1228,13 @@ mod tests {
                 service_type: "ClusterIP".into(),
                 cluster_ip: Some("None".into()),
                 external_name: None,
+                status: "Active".into(),
                 ports: vec![ServicePortSummary {
                     port: 5432,
                     protocol: "TCP".into(),
                     node_port: None
                 }],
+                ..Default::default()
             }
         );
         assert_eq!(result[1].service_type, "ExternalName");

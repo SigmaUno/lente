@@ -18,7 +18,8 @@ use lente_kube::{
     gateway_api::{GatewayApiSummary, describe_gateway_api},
     generic_resources::{
         GenericObjectSummary, GenericResourceError, ObjectDisplayMeta, ObjectWatchError,
-        ObjectWatchState, get_object_yaml, list_objects_with_display, watch_objects,
+        ObjectWatchState, get_object_yaml, list_objects_all_namespaces_with_display,
+        list_objects_with_display, watch_objects, watch_objects_all_namespaces,
     },
     kubeconfig::TrustedKubeconfig,
     node_cordon::NodeCordoner,
@@ -464,6 +465,7 @@ impl ReadAccess {
     pub(super) async fn list_objects(
         self,
         resource: &DiscoveredResource,
+        all_namespaces: bool,
     ) -> Result<
         (
             Vec<GenericObjectSummary>,
@@ -472,7 +474,15 @@ impl ReadAccess {
         ListFailure,
     > {
         match self {
-            Self::Approved(session) => session.list_objects_with_display(resource).await,
+            Self::Approved(session) => {
+                if all_namespaces {
+                    session
+                        .list_objects_all_namespaces_with_display(resource)
+                        .await
+                } else {
+                    session.list_objects_with_display(resource).await
+                }
+            }
             Self::Static {
                 kubeconfig,
                 context,
@@ -484,7 +494,11 @@ impl ReadAccess {
                         message: error.to_string(),
                         retryable: false,
                     })?;
-                list_objects_with_display(config, resource).await
+                if all_namespaces {
+                    list_objects_all_namespaces_with_display(config, resource).await
+                } else {
+                    list_objects_with_display(config, resource).await
+                }
             }
         }
         .map_err(ListFailure::from)
@@ -493,10 +507,19 @@ impl ReadAccess {
     pub(super) async fn watch_objects(
         self,
         resource: &DiscoveredResource,
+        all_namespaces: bool,
         updates: watch::Sender<ObjectWatchState>,
     ) -> Result<(), Arc<ObjectWatchError>> {
         match self {
-            Self::Approved(session) => session.watch_objects(resource, updates).await,
+            Self::Approved(session) => {
+                if all_namespaces {
+                    session
+                        .watch_objects_all_namespaces(resource, updates)
+                        .await
+                } else {
+                    session.watch_objects(resource, updates).await
+                }
+            }
             Self::Static {
                 kubeconfig,
                 context,
@@ -505,7 +528,11 @@ impl ReadAccess {
                 let config = kubeconfig
                     .select(Some(&context), Some(&namespace))
                     .map_err(|_| Arc::new(ObjectWatchError::Credentials))?;
-                watch_objects(config, resource, updates).await
+                if all_namespaces {
+                    watch_objects_all_namespaces(config, resource, updates).await
+                } else {
+                    watch_objects(config, resource, updates).await
+                }
             }
         }
     }
@@ -522,8 +549,9 @@ impl ReadAccess {
                 context,
                 namespace,
             } => {
+                let target_ns = object.namespace.as_deref().unwrap_or(&namespace);
                 let config = kubeconfig
-                    .select(Some(&context), Some(&namespace))
+                    .select(Some(&context), Some(target_ns))
                     .map_err(|error| error.to_string())?;
                 get_object_yaml(config, resource, object).await
             }

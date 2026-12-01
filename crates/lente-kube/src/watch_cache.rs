@@ -54,6 +54,14 @@ impl WatchScopeKey {
             resource,
         }
     }
+
+    pub fn all_namespaces(context: impl Into<String>, resource: WatchedResource) -> Self {
+        Self {
+            context: context.into(),
+            namespace: Some("*".into()),
+            resource,
+        }
+    }
 }
 
 struct SharedEntry {

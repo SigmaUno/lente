@@ -520,6 +520,7 @@ mod tests {
                     node_port: None,
                 })
                 .to_vec(),
+            ..Default::default()
         }
     }
 

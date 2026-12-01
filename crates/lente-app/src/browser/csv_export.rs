@@ -534,6 +534,7 @@ mod tests {
                         node_port: None,
                     },
                 ],
+                ..Default::default()
             },
             ServiceSummary {
                 name: "other".into(),
@@ -543,6 +544,7 @@ mod tests {
                 cluster_ip: None,
                 external_name: None,
                 ports: vec![],
+                ..Default::default()
             },
         ]);
         let snapshot =
@@ -609,6 +611,7 @@ mod tests {
                 desired_replicas: 3,
                 ready_replicas: 2,
                 available_replicas: 1,
+                ..Default::default()
             },
             uid: Some("hidden-deployment-uid".into()),
         }
@@ -627,6 +630,7 @@ mod tests {
                 protocol: "TCP".into(),
                 node_port: None,
             }],
+            ..Default::default()
         })
     }
 
@@ -965,6 +969,7 @@ mod tests {
                 desired_replicas: 1,
                 ready_replicas: 1,
                 available_replicas: 1,
+                ..Default::default()
             },
             DeploymentSummary {
                 name: "zeta".into(),
@@ -972,6 +977,7 @@ mod tests {
                 desired_replicas: 5,
                 ready_replicas: 5,
                 available_replicas: 5,
+                ..Default::default()
             },
         ]);
         let snapshot = Snapshot::from_resources_sorted(
@@ -979,7 +985,7 @@ mod tests {
             "ctx",
             Some("team"),
             String::new(),
-            Some(TableSort::new(1, SortDirection::Descending)),
+            Some(TableSort::new(3, SortDirection::Descending)),
         )
         .unwrap();
         assert_eq!(snapshot.rows[0][0], "zeta");

@@ -455,25 +455,29 @@ impl Resources {
                     };
                 };
                 let selected = pod.map(|pod| &pod.read(cx).target);
-                let status = px(152.);
-                let restarts = px(92.);
+                let ns_col = px(148.);
+                let status = px(148.);
+                let restarts = px(88.);
                 let mut visible: Vec<_> = items
                     .iter()
-                    .filter(|pod| pod.name.contains(query))
+                    .filter(|pod| pod.name.contains(query) || pod.namespace.contains(query))
                     .collect();
                 sort_pods(&mut visible, sort);
                 sortable_table(
                     ResourceKind::Pods,
                     sort,
-                    "Pods in the selected namespace",
-                    "No pods in this namespace.",
+                    "Pods in the selected scope",
+                    "No pods in this scope.",
                     items.is_empty(),
                     &[
+                        SortableColumn::asc("Namespace", ns_col),
                         SortableColumn::asc("Status", status),
                         SortableColumn::desc("Restarts", restarts),
                     ],
                     visible.into_iter().map(|pod| {
                         let name = pod.name.clone();
+                        let pod_ns = pod.namespace.clone();
+                        let click_ns = pod_ns.clone();
                         let is_selected =
                             selected.is_some_and(|target| target.matches_summary(pod));
                         let phase_color = pod_phase_color(&pod.status, theme);
@@ -481,7 +485,7 @@ impl Resources {
                             .when(is_selected, |row| row.bg(theme.primary.opacity(0.13)))
                             .child(name_cell(
                                 row_button(
-                                    SharedString::from(format!("pod-{name}")),
+                                    SharedString::from(format!("pod-{pod_ns}-{name}")),
                                     name.clone(),
                                     format!(
                                         "Open pod {name}, {}, {} restarts",
@@ -492,9 +496,15 @@ impl Resources {
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
-                                        this.open_pod(&name, window, cx);
+                                        this.open_pod(&name, Some(&click_ns), window, cx);
                                     },
                                 )),
+                            ))
+                            .child(namespace_cell(
+                                format!("pod-ns-{pod_ns}-{}", pod.name),
+                                ns_col,
+                                pod_ns,
+                                cx,
                             ))
                             .child(
                                 TableCell::new()
@@ -519,25 +529,33 @@ impl Resources {
                 )
             }
             Self::Deployments(items) => {
-                let count = px(104.);
+                let ns_col = px(148.);
+                let pods_col = px(96.);
+                let replicas_col = px(88.);
+                let age_col = px(84.);
+                let conditions_col = px(188.);
                 let mut visible: Vec<_> = items
                     .iter()
-                    .filter(|item| item.name.contains(query))
+                    .filter(|item| item.name.contains(query) || item.namespace.contains(query))
                     .collect();
                 sort_deployments(&mut visible, sort);
                 sortable_table(
                     ResourceKind::Deployments,
                     sort,
-                    "Deployments in the selected namespace",
-                    "No deployments in this namespace.",
+                    "Deployments in the selected scope",
+                    "No deployments in this scope.",
                     items.is_empty(),
                     &[
-                        SortableColumn::desc("Desired", count),
-                        SortableColumn::desc("Ready", count),
-                        SortableColumn::desc("Available", count),
+                        SortableColumn::asc("Namespace", ns_col),
+                        SortableColumn::desc("Pods", pods_col),
+                        SortableColumn::desc("Replicas", replicas_col),
+                        SortableColumn::asc("Age", age_col),
+                        SortableColumn::asc("Conditions", conditions_col),
                     ],
                     visible.into_iter().map(|item| {
                         let name = item.name.clone();
+                        let dep_ns = item.namespace.clone();
+                        let click_ns = dep_ns.clone();
                         let is_selected = deployment == Some(name.as_str());
                         let ready_color = if item.desired_replicas == 0 {
                             theme.muted_foreground
@@ -550,11 +568,16 @@ impl Resources {
                         } else {
                             theme.warning
                         };
+                        let age = item
+                            .creation_timestamp
+                            .as_deref()
+                            .and_then(lente_kube::generic_resources::format_age_from_rfc3339)
+                            .unwrap_or_else(|| "—".to_owned());
                         TableRow::new()
                             .when(is_selected, |row| row.bg(theme.primary.opacity(0.13)))
                             .child(name_cell(
                                 row_button(
-                                    SharedString::from(format!("deployment-{name}")),
+                                    SharedString::from(format!("deployment-{dep_ns}-{name}")),
                                     name.clone(),
                                     format!(
                                         "Open deployment {name}, {} of {} replicas ready",
@@ -565,42 +588,84 @@ impl Resources {
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
-                                        this.open_deployment(&name, window, cx);
+                                        this.open_deployment(&name, Some(&click_ns), window, cx);
                                     },
                                 )),
                             ))
-                            .child(mono_cell(count, item.desired_replicas.to_string()))
-                            .child(TableCell::new().w(count).flex_shrink_0().child(status_pill(
-                                format!("{}/{}", item.ready_replicas, item.desired_replicas),
-                                ready_color,
-                            )))
-                            .child(mono_cell(count, item.available_replicas.to_string()))
+                            .child(namespace_cell(
+                                format!("dep-ns-{dep_ns}-{}", item.name),
+                                ns_col,
+                                dep_ns,
+                                cx,
+                            ))
+                            .child(
+                                TableCell::new()
+                                    .w(pods_col)
+                                    .flex_shrink_0()
+                                    .child(status_pill(
+                                        format!(
+                                            "{}/{}",
+                                            item.ready_replicas, item.desired_replicas
+                                        ),
+                                        ready_color,
+                                    )),
+                            )
+                            .child(mono_cell(replicas_col, item.desired_replicas.to_string()))
+                            .child(mono_cell(age_col, age))
+                            .child(
+                                TableCell::new().w(conditions_col).flex_shrink_0().child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .overflow_hidden()
+                                        .children(item.conditions.iter().take(2).map(|cond| {
+                                            let tone = match cond.as_str() {
+                                                "Available" => theme.success,
+                                                "Progressing" => theme.info,
+                                                _ => theme.warning,
+                                            };
+                                            badge(cond.clone(), tone)
+                                        })),
+                                ),
+                            )
                     }),
                     cx,
                 )
             }
             Self::Services(items) => {
-                let service_type = px(136.);
-                let address = px(164.);
-                let ports = px(200.);
+                let ns_col = px(140.);
+                let service_type = px(116.);
+                let cluster_ip = px(132.);
+                let ports = px(150.);
+                let external_ip = px(136.);
+                let selector_col = px(176.);
+                let age_col = px(76.);
+                let status_col = px(92.);
                 let mut visible: Vec<_> = items
                     .iter()
-                    .filter(|item| item.name.contains(query))
+                    .filter(|item| item.name.contains(query) || item.namespace.contains(query))
                     .collect();
                 sort_services(&mut visible, sort);
                 sortable_table(
                     ResourceKind::Services,
                     sort,
-                    "Services in the selected namespace",
-                    "No services in this namespace.",
+                    "Services in the selected scope",
+                    "No services in this scope.",
                     items.is_empty(),
                     &[
+                        SortableColumn::asc("Namespace", ns_col),
                         SortableColumn::asc("Type", service_type),
-                        SortableColumn::asc("Address", address),
+                        SortableColumn::asc("Cluster IP", cluster_ip),
                         SortableColumn::asc("Ports", ports),
+                        SortableColumn::asc("External IP", external_ip),
+                        SortableColumn::asc("Selector", selector_col),
+                        SortableColumn::asc("Age", age_col),
+                        SortableColumn::asc("Status", status_col),
                     ],
                     visible.into_iter().map(|item| {
                         let selection = item.clone();
+                        let svc_ns = item.namespace.clone();
                         let has_uid = item.uid.as_deref().is_some_and(|uid| !uid.is_empty());
                         let is_selected =
                             service.is_some_and(|current| same_service(current, item));
@@ -610,11 +675,41 @@ impl Resources {
                             "ExternalName" => theme.info,
                             _ => theme.muted_foreground,
                         };
+                        let ext_ips = if item.external_ips.is_empty() {
+                            "—".to_owned()
+                        } else {
+                            item.external_ips.join(", ")
+                        };
+                        let selector_text = if item.selector.is_empty() {
+                            "—".to_owned()
+                        } else {
+                            item.selector
+                                .iter()
+                                .take(2)
+                                .map(|(k, v)| format!("{k}={v}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        };
+                        let age = item
+                            .creation_timestamp
+                            .as_deref()
+                            .and_then(lente_kube::generic_resources::format_age_from_rfc3339)
+                            .unwrap_or_else(|| "—".to_owned());
+                        let status_text = if item.status.is_empty() {
+                            "Active".to_owned()
+                        } else {
+                            item.status.clone()
+                        };
+                        let status_tone = if status_text == "Active" {
+                            theme.success
+                        } else {
+                            theme.warning
+                        };
                         TableRow::new()
                             .when(is_selected, |row| row.bg(theme.primary.opacity(0.13)))
                             .child(name_cell(
                                 row_button(
-                                    SharedString::from(format!("service-{}", item.name)),
+                                    SharedString::from(format!("service-{svc_ns}-{}", item.name)),
                                     item.name.clone(),
                                     if has_uid {
                                         format!("Open Service {}, {}", item.name, item.service_type)
@@ -633,14 +728,37 @@ impl Resources {
                                     },
                                 )),
                             ))
+                            .child(namespace_cell(
+                                format!("svc-ns-{svc_ns}-{}", item.name),
+                                ns_col,
+                                svc_ns,
+                                cx,
+                            ))
                             .child(
                                 TableCell::new()
                                     .w(service_type)
                                     .flex_shrink_0()
                                     .child(badge(item.service_type.clone(), type_color)),
                             )
-                            .child(mono_cell(address, service_address(item).to_owned()))
+                            .child(mono_cell(cluster_ip, service_address(item).to_owned()))
                             .child(mono_cell(ports, service_ports(&item.ports)))
+                            .child(mono_cell(external_ip, ext_ips))
+                            .child(cell(
+                                selector_col,
+                                div()
+                                    .truncate()
+                                    .font_family("monospace")
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(selector_text),
+                            ))
+                            .child(mono_cell(age_col, age))
+                            .child(
+                                TableCell::new()
+                                    .w(status_col)
+                                    .flex_shrink_0()
+                                    .child(status_pill(status_text, status_tone)),
+                            )
                     }),
                     cx,
                 )
@@ -734,7 +852,12 @@ impl Resources {
                         TableRow::new()
                             .when(is_warning, |row| row.bg(theme.warning.opacity(0.06)))
                             .child(name_cell(div().truncate().child(item.name.clone())))
-                            .child(cell(event_namespace, item.namespace.clone()))
+                            .child(namespace_cell(
+                                format!("event-ns-{}-{}", item.namespace, item.name),
+                                event_namespace,
+                                item.namespace.clone(),
+                                cx,
+                            ))
                             .child(
                                 TableCell::new()
                                     .w(reason)
@@ -885,6 +1008,31 @@ pub(super) fn badge(label: impl Into<SharedString>, color: Hsla) -> Div {
 
 pub(super) fn name_cell(value: impl IntoElement) -> TableCell {
     TableCell::new().flex_1().min_w_0().child(value)
+}
+
+fn namespace_cell(
+    id: String,
+    width: Pixels,
+    namespace: String,
+    cx: &Context<Browser>,
+) -> TableCell {
+    let accent = cx.theme().primary;
+    let target = namespace.clone();
+    cell(
+        width,
+        Button::new(SharedString::from(id))
+            .ghost()
+            .h_6()
+            .px_1()
+            .justify_start()
+            .accessibility_label(format!("Filter to namespace {namespace}"))
+            .child(div().truncate().text_color(accent).child(namespace))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if namespace_override(&target) == Ok(Some(target.as_str())) {
+                    this.set_namespace(Some(&target), window, cx);
+                }
+            })),
+    )
 }
 
 pub(super) fn cell(width: Pixels, value: impl IntoElement) -> TableCell {

@@ -324,6 +324,7 @@ fn rejects_foreign_events_and_versions_before_changing_snapshot() {
                 &event("ADDED", item),
                 &descriptor(),
                 Some("team"),
+                false,
                 &mut cache,
                 &updates
             ),

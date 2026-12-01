@@ -481,6 +481,7 @@ mod tests {
                         desired_replicas: 2,
                         ready_replicas: 1,
                         available_replicas: 1,
+                        ..Default::default()
                     },
                     uid: Some("deployment-uid".into()),
                 },
@@ -492,6 +493,7 @@ mod tests {
                     cluster_ip: None,
                     external_name: None,
                     ports: vec![],
+                    ..Default::default()
                 }),
             ],
         };
@@ -575,6 +577,7 @@ mod tests {
                 desired_replicas: 2,
                 ready_replicas: 1,
                 available_replicas: 1,
+                ..Default::default()
             },
             uid: uid.map(str::to_owned),
         };
@@ -587,6 +590,7 @@ mod tests {
                 cluster_ip: None,
                 external_name: None,
                 ports: vec![],
+                ..Default::default()
             })
         };
         for uid in [

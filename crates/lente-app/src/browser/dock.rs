@@ -1,18 +1,38 @@
 //! Resizable and collapsible bottom workbench dock (`Terminal` & `AI` tabs)
-//! modeled after the modern Lens / Recur split-pane studio layout.
+//! backed by real local PTY sessions (`alacritty_terminal::tty`).
+//!
+//! - **Terminal** launches an interactive local shell (`$SHELL`) with the active
+//!   cluster context (`KUBECONFIG`, `LENTE_CONTEXT`, `LENTE_NAMESPACE`) injected.
+//! - **AI** launches a local PTY that immediately `exec`s the chosen AI CLI
+//!   (`codex`, `agy`, `claude`, `gemini`, `opencode`, `aider`, or any custom
+//!   command).
+
+use std::collections::HashMap;
 
 use gpui_kit::component::{
-    Disableable, Icon, IconName, StyledExt,
+    ActiveTheme, Disableable, Icon, IconName, Selectable,
+    alert::Alert,
     button::{Button, ButtonVariants},
+    input::{Input, InputEvent, InputState},
+    scroll::Scrollbar,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::{Browser, ResourceKind};
-use crate::ui::{SurfaceTokens, meta_chip};
+use super::Browser;
+use crate::ui::{
+    SurfaceTokens,
+    local_pty::{
+        AI_CLI_PRESETS, LocalPtyConfig, LocalPtyEvent, LocalPtySession, default_ai_command,
+        default_shell_label, detect_installed_ai_clis, save_ai_command,
+    },
+    meta_chip, status_chip,
+    terminal::{TerminalPalette, key_down_to_vt_bytes, paste_bytes, render_rows},
+    toast_success,
+};
 
-pub(super) const DEFAULT_DOCK_HEIGHT: Pixels = px(268.);
-pub(super) const MIN_DOCK_HEIGHT: Pixels = px(150.);
+pub(super) const DEFAULT_DOCK_HEIGHT: Pixels = px(300.);
+pub(super) const MIN_DOCK_HEIGHT: Pixels = px(160.);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DockTab {
@@ -45,27 +65,127 @@ impl Render for DockResizeDrag {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LocalTerminalPhase {
+    Idle,
+    Running,
+    Exited(Option<i32>),
+    Failed(String),
+}
+
+impl LocalTerminalPhase {
+    fn label(&self) -> String {
+        match self {
+            Self::Idle => "Ready".into(),
+            Self::Running => "Running".into(),
+            Self::Exited(Some(0)) => "Exited (0)".into(),
+            Self::Exited(Some(code)) => format!("Exited ({code})"),
+            Self::Exited(None) => "Exited".into(),
+            Self::Failed(_) => "Failed".into(),
+        }
+    }
+
+    fn running(&self) -> bool {
+        matches!(self, Self::Running)
+    }
+}
+
+struct DockTerminalState {
+    session: Option<LocalPtySession>,
+    phase: LocalTerminalPhase,
+    title: Option<String>,
+    focus: FocusHandle,
+    scroll: ScrollHandle,
+    task: Option<Task<()>>,
+    revision: u64,
+    running_command: Option<String>,
+}
+
+impl DockTerminalState {
+    fn new(cx: &mut Context<Browser>) -> Self {
+        Self {
+            session: None,
+            phase: LocalTerminalPhase::Idle,
+            title: None,
+            focus: cx.focus_handle().tab_stop(true),
+            scroll: ScrollHandle::default(),
+            task: None,
+            revision: 0,
+            running_command: None,
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.task = None;
+        if let Some(session) = self.session.take() {
+            session.shutdown();
+        }
+        self.title = None;
+        self.phase = LocalTerminalPhase::Idle;
+    }
+}
+
 pub(super) struct WorkbenchDock {
     pub(super) open: bool,
     pub(super) maximized: bool,
     pub(super) height: Pixels,
     pub(super) tabs: Vec<DockTab>,
     pub(super) active: DockTab,
-}
-
-impl Default for WorkbenchDock {
-    fn default() -> Self {
-        Self {
-            open: true,
-            maximized: false,
-            height: DEFAULT_DOCK_HEIGHT,
-            tabs: vec![DockTab::Terminal, DockTab::Ai],
-            active: DockTab::Ai,
-        }
-    }
+    local_terminal: DockTerminalState,
+    ai_terminal: DockTerminalState,
+    ai_command: String,
+    ai_command_input: Entity<InputState>,
+    detected_ai_clis: Vec<String>,
+    _ai_input_sub: Subscription,
 }
 
 impl WorkbenchDock {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<Browser>) -> Self {
+        let detected_ai_clis = detect_installed_ai_clis();
+        let ai_command = default_ai_command(&detected_ai_clis);
+        let initial_cmd = ai_command.clone();
+        let ai_command_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(initial_cmd)
+                .placeholder("codex, agy, claude, gemini…")
+        });
+        let ai_input_sub =
+            cx.subscribe_in(&ai_command_input, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let cmd = this.dock.ai_command_input.read(cx).value().to_string();
+                    this.select_ai_cli(cmd, window, cx);
+                }
+            });
+        Self {
+            open: false,
+            maximized: false,
+            height: DEFAULT_DOCK_HEIGHT,
+            tabs: vec![DockTab::Terminal, DockTab::Ai],
+            active: DockTab::Terminal,
+            local_terminal: DockTerminalState::new(cx),
+            ai_terminal: DockTerminalState::new(cx),
+            ai_command,
+            ai_command_input,
+            detected_ai_clis,
+            _ai_input_sub: ai_input_sub,
+        }
+    }
+
+    fn terminal_state(&self, tab: DockTab) -> &DockTerminalState {
+        match tab {
+            DockTab::Terminal => &self.local_terminal,
+            DockTab::Ai => &self.ai_terminal,
+        }
+    }
+
+    fn terminal_state_mut(&mut self, tab: DockTab) -> &mut DockTerminalState {
+        match tab {
+            DockTab::Terminal => &mut self.local_terminal,
+            DockTab::Ai => &mut self.ai_terminal,
+        }
+    }
+
     pub(super) fn open_tab(&mut self, tab: DockTab) {
         if !self.tabs.contains(&tab) {
             self.tabs.push(tab);
@@ -75,6 +195,7 @@ impl WorkbenchDock {
     }
 
     pub(super) fn close_tab(&mut self, tab: DockTab) {
+        self.terminal_state_mut(tab).cancel();
         self.tabs.retain(|existing| *existing != tab);
         if self.tabs.is_empty() {
             self.open = false;
@@ -84,13 +205,16 @@ impl WorkbenchDock {
         }
     }
 
-    pub(super) fn add_tab(&mut self) {
+    pub(super) fn add_tab(&mut self) -> DockTab {
         if !self.tabs.contains(&DockTab::Terminal) {
             self.open_tab(DockTab::Terminal);
+            DockTab::Terminal
         } else if !self.tabs.contains(&DockTab::Ai) {
             self.open_tab(DockTab::Ai);
+            DockTab::Ai
         } else {
             self.open = true;
+            self.active
         }
     }
 
@@ -124,55 +248,266 @@ impl WorkbenchDock {
     }
 }
 
+fn compute_grid_size(viewport: Size<Pixels>, sidebar_w: Pixels, container_h: Pixels) -> (u16, u16) {
+    let usable_w = (f32::from(viewport.width) - f32::from(sidebar_w) - 44.0).max(320.0);
+    let usable_h = (f32::from(container_h) - 34.0 - 44.0 - 24.0).max(72.0);
+    let cols = (usable_w / 7.4).floor().clamp(40.0, 220.0) as u16;
+    let rows = (usable_h / 18.0).floor().clamp(6.0, 80.0) as u16;
+    (cols, rows)
+}
+
 impl Browser {
-    pub(super) fn render_dock(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    /// Open the bottom dock on the local shell **Terminal** tab, starting the
+    /// local `$SHELL` PTY immediately if not already running.
+    pub(super) fn open_dock_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dock.open_tab(DockTab::Terminal);
+        if matches!(self.dock.local_terminal.phase, LocalTerminalPhase::Idle) {
+            self.launch_dock_pty(DockTab::Terminal, None, window, cx);
+        } else {
+            self.dock.local_terminal.focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Open the bottom dock on the **AI** tab, immediately `exec`ing the
+    /// configured AI CLI command (`codex`, `agy`, `claude`, …) in a local PTY
+    /// if not already running.
+    pub(super) fn open_dock_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dock.open_tab(DockTab::Ai);
+        if matches!(self.dock.ai_terminal.phase, LocalTerminalPhase::Idle) {
+            let cmd = self.dock.ai_command.clone();
+            self.launch_dock_pty(DockTab::Ai, Some(cmd), window, cx);
+        } else {
+            self.dock.ai_terminal.focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Persist a new AI CLI command (preset or custom) and immediately launch
+    /// it in the AI dock terminal.
+    pub(super) fn select_ai_cli(
+        &mut self,
+        command: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = command.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.dock.ai_command = trimmed.clone();
+        self.dock.ai_command_input.update(cx, |input, cx| {
+            input.set_value(trimmed.clone(), window, cx);
+        });
+        save_ai_command(&trimmed);
+        self.dock.open_tab(DockTab::Ai);
+        self.launch_dock_pty(DockTab::Ai, Some(trimmed), window, cx);
+    }
+
+    fn dock_container_height(&self, window: &Window) -> Pixels {
+        if !self.dock.open {
+            px(34.)
+        } else if self.dock.maximized {
+            (window.viewport_size().height - px(140.)).max(MIN_DOCK_HEIGHT)
+        } else {
+            self.dock.height.clamp(
+                MIN_DOCK_HEIGHT,
+                (window.viewport_size().height - px(180.)).max(MIN_DOCK_HEIGHT),
+            )
+        }
+    }
+
+    fn launch_dock_pty(
+        &mut self,
+        tab: DockTab,
+        command: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let container_h = self.dock_container_height(window);
+        let (cols, rows) =
+            compute_grid_size(window.viewport_size(), self.sidebar_width, container_h);
+        let palette = TerminalPalette::from_app(cx);
+
+        let mut env_vars = HashMap::new();
+        if let Some(path) = self
+            .kubeconfig
+            .as_ref()
+            .and_then(|loaded| loaded.path.as_ref())
+        {
+            env_vars.insert("KUBECONFIG".into(), path.to_string_lossy().into_owned());
+        }
+        if let Some(context) = self.context.as_deref() {
+            env_vars.insert("LENTE_CONTEXT".into(), context.to_owned());
+        }
+        if let Some(namespace) = self.effective_namespace.as_deref() {
+            env_vars.insert("LENTE_NAMESPACE".into(), namespace.to_owned());
+        }
+
+        let state = self.dock.terminal_state_mut(tab);
+        state.cancel();
+        let revision = state.revision;
+        state.running_command = command.clone();
+
+        let config = LocalPtyConfig {
+            command,
+            working_directory: std::env::current_dir().ok(),
+            env: env_vars,
+            cols,
+            rows,
+            palette,
+        };
+
+        match LocalPtySession::spawn(config) {
+            Ok((session, mut events)) => {
+                state.session = Some(session);
+                state.phase = LocalTerminalPhase::Running;
+                state.focus.focus(window, cx);
+                state.task = Some(cx.spawn(async move |this, cx| {
+                    while let Some(event) = events.recv().await {
+                        let keep_going = this
+                            .update(cx, |this, cx| {
+                                let term_state = this.dock.terminal_state_mut(tab);
+                                if term_state.revision != revision {
+                                    return false;
+                                }
+                                match event {
+                                    LocalPtyEvent::Wakeup => {
+                                        if let Some(session) = term_state.session.as_ref() {
+                                            session.clear_wakeup();
+                                            if !session.alt_screen() {
+                                                term_state.scroll.scroll_to_bottom();
+                                            }
+                                        }
+                                        cx.notify();
+                                        true
+                                    }
+                                    LocalPtyEvent::Title(title) => {
+                                        term_state.title =
+                                            (!title.trim().is_empty()).then_some(title);
+                                        cx.notify();
+                                        true
+                                    }
+                                    LocalPtyEvent::Exited(code) => {
+                                        term_state.phase = LocalTerminalPhase::Exited(code);
+                                        term_state.task = None;
+                                        cx.notify();
+                                        false
+                                    }
+                                }
+                            })
+                            .unwrap_or(false);
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                }));
+            }
+            Err(err) => {
+                state.phase = LocalTerminalPhase::Failed(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_dock_terminal_key_down(
+        &mut self,
+        tab: DockTab,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        // Ctrl+Shift+V pastes into the active local PTY.
+        if ks.modifiers.control && ks.modifiers.shift && !ks.modifiers.alt {
+            match ks.key.as_str() {
+                "v" | "V" => {
+                    self.paste_into_dock_terminal(tab, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "c" | "C" => {
+                    self.copy_dock_terminal(tab, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        let state = self.dock.terminal_state(tab);
+        if !state.phase.running() {
+            return;
+        }
+        let Some(session) = state.session.as_ref() else {
+            return;
+        };
+        if let Some(bytes) = key_down_to_vt_bytes(event, session.app_cursor_mode()) {
+            session.write_bytes(bytes);
+            cx.stop_propagation();
+        }
+    }
+
+    fn paste_into_dock_terminal(&self, tab: DockTab, cx: &mut Context<Self>) {
+        let state = self.dock.terminal_state(tab);
+        if !state.phase.running() {
+            return;
+        }
+        let Some(session) = state.session.as_ref() else {
+            return;
+        };
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+            && !text.is_empty()
+        {
+            session.write_bytes(paste_bytes(&text, session.bracketed_paste()));
+        }
+    }
+
+    fn copy_dock_terminal(&self, tab: DockTab, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.dock.terminal_state(tab).session.as_ref() else {
+            return;
+        };
+        let text = session.extract_plain_text();
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        toast_success(
+            "Terminal copied",
+            "Copied terminal scrollback to clipboard.",
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn render_dock(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let container_height = self.dock_container_height(window);
+        let active = self.dock.active;
+        let open = self.dock.open;
+        let maximized = self.dock.maximized;
+
+        // Keep the live PTY grid synced with the dock dimensions so TUI apps
+        // (codex, claude, agy, vim, k9s) reflow smoothly on dock drag/maximize.
+        if open {
+            let (cols, rows) =
+                compute_grid_size(window.viewport_size(), self.sidebar_width, container_height);
+            if let Some(session) = self.dock.terminal_state_mut(active).session.as_mut()
+                && (session.cols() != cols || session.rows() != rows)
+            {
+                session.resize(cols, rows);
+            }
+        }
+
         let tokens = SurfaceTokens::from_app(cx);
-        let dock = &self.dock;
-        let active = dock.active;
-        let open = dock.open;
-        let maximized = dock.maximized;
-        let tabs = dock.tabs.clone();
-        let no_context = self.context.is_none();
-        let scope_locked = self.mutation_scope_locked(cx);
+        let tabs = self.dock.tabs.clone();
 
         let body = if open {
-            let content = match active {
-                DockTab::Terminal => {
-                    if let Some(pod) = self.pod.clone() {
-                        pod.update(cx, |pod, cx| pod.dock_terminal(window, cx))
-                    } else {
-                        self.empty_dock_card(
-                            IconName::SquareTerminal,
-                            "POD TERMINAL · ALACRITTY VT100",
-                            "Open an interactive container shell",
-                            "Select any Pod from the Workloads → Pods view to launch an interactive VT100 exec/attach session right inside this dock.",
-                            "Browse Pods",
-                            no_context || scope_locked,
-                            cx,
-                        )
-                    }
-                }
-                DockTab::Ai => {
-                    if let Some(pod) = self.pod.clone() {
-                        pod.update(cx, |pod, cx| pod.dock_ai(cx))
-                    } else {
-                        self.empty_dock_card(
-                            IconName::Bot,
-                            "LENTE LOCAL AI · FREE & PRIVATE",
-                            "Ask local AI about your cluster",
-                            "Summarize and diagnose failing Kubernetes Pods using your local Ollama model with bounded, redacted evidence — no cloud account or subscription required.",
-                            "Browse Pods",
-                            no_context || scope_locked,
-                            cx,
-                        )
-                    }
-                }
-            };
+            let content = self.render_dock_terminal_body(active, window, cx);
             Some(
                 div()
                     .flex_1()
                     .min_h_0()
-                    .p_3()
+                    .p_2()
                     .bg(tokens.canvas)
                     .overflow_hidden()
                     .flex()
@@ -181,17 +516,6 @@ impl Browser {
             )
         } else {
             None
-        };
-
-        let container_height = if !open {
-            px(34.)
-        } else if maximized {
-            (window.viewport_size().height - px(140.)).max(MIN_DOCK_HEIGHT)
-        } else {
-            dock.height.clamp(
-                MIN_DOCK_HEIGHT,
-                (window.viewport_size().height - px(180.)).max(MIN_DOCK_HEIGHT),
-            )
         };
 
         div()
@@ -228,6 +552,7 @@ impl Browser {
                             .gap_1()
                             .children(tabs.into_iter().map(|tab| {
                                 let is_active = open && active == tab;
+                                let is_running = self.dock.terminal_state(tab).phase.running();
                                 div()
                                     .id(("dock-tab", tab as usize))
                                     .flex()
@@ -271,11 +596,25 @@ impl Browser {
                                                             tokens.muted
                                                         },
                                                     ))
-                                                    .child(tab.label()),
+                                                    .child(tab.label())
+                                                    .when(is_running, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .size(px(6.))
+                                                                .rounded_full()
+                                                                .bg(tokens.success),
+                                                        )
+                                                    }),
                                             )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.dock.open_tab(tab);
-                                                cx.notify();
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                match tab {
+                                                    DockTab::Terminal => {
+                                                        this.open_dock_terminal(window, cx);
+                                                    }
+                                                    DockTab::Ai => {
+                                                        this.open_dock_ai(window, cx);
+                                                    }
+                                                }
                                             })),
                                     )
                                     .child(
@@ -302,9 +641,14 @@ impl Browser {
                                     .icon(IconName::Plus)
                                     .tooltip("Open Terminal or AI tab")
                                     .accessibility_label("Open Terminal or AI tab")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.dock.add_tab();
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let tab = this.dock.add_tab();
+                                        match tab {
+                                            DockTab::Terminal => {
+                                                this.open_dock_terminal(window, cx);
+                                            }
+                                            DockTab::Ai => this.open_dock_ai(window, cx),
+                                        }
                                     })),
                             ),
                     )
@@ -354,9 +698,18 @@ impl Browser {
                                     } else {
                                         "Expand dock"
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.dock.toggle_open();
-                                        cx.notify();
+                                        if this.dock.open {
+                                            match this.dock.active {
+                                                DockTab::Terminal => {
+                                                    this.open_dock_terminal(window, cx);
+                                                }
+                                                DockTab::Ai => this.open_dock_ai(window, cx),
+                                            }
+                                        } else {
+                                            cx.notify();
+                                        }
                                     })),
                             ),
                     ),
@@ -365,90 +718,305 @@ impl Browser {
             .into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn empty_dock_card(
+    fn render_dock_terminal_body(
         &self,
-        icon: IconName,
-        badge: &'static str,
-        title: &'static str,
-        description: &'static str,
-        cta_label: &'static str,
-        disabled: bool,
+        tab: DockTab,
+        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let tokens = SurfaceTokens::from_app(cx);
+        let palette = TerminalPalette::from_app(cx);
+        let state = self.dock.terminal_state(tab);
+        let running = state.phase.running();
+        let focused = state.focus.is_focused(window);
+        let has_session = state.session.is_some();
+        let vt_rows = state
+            .session
+            .as_ref()
+            .map(|session| session.snapshot_rows(&palette, focused && running))
+            .unwrap_or_default();
+        let status_tone = match &state.phase {
+            LocalTerminalPhase::Running => tokens.success,
+            LocalTerminalPhase::Failed(_) => cx.theme().danger,
+            LocalTerminalPhase::Exited(Some(code)) if *code != 0 => tokens.warning,
+            _ => tokens.muted,
+        };
+        let context_badge = match (self.context.as_deref(), self.effective_namespace.as_deref()) {
+            (Some(ctx), Some(ns)) => Some(format!("{ctx} / {ns}")),
+            (Some(ctx), None) => Some(ctx.to_owned()),
+            _ => None,
+        };
+
+        let toolbar = match tab {
+            DockTab::Terminal => div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .overflow_hidden()
+                        .child(status_chip(state.phase.label(), status_tone))
+                        .child(meta_chip(default_shell_label(), cx))
+                        .when_some(context_badge, |row, badge| row.child(meta_chip(badge, cx)))
+                        .when_some(state.title.clone(), |row, title| {
+                            row.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(tokens.muted)
+                                    .child(title),
+                            )
+                        }),
+                )
+                .child(self.dock_terminal_actions(tab, running, has_session, cx)),
+            DockTab::Ai => {
+                let active_cmd = self.dock.ai_command.clone();
+                let detected = &self.dock.detected_ai_clis;
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .child(status_chip(state.phase.label(), status_tone))
+                            .children(AI_CLI_PRESETS.iter().enumerate().map(
+                                |(idx, (cmd, label))| {
+                                    let is_selected = active_cmd == *cmd
+                                        || active_cmd
+                                            .split_whitespace()
+                                            .next()
+                                            .is_some_and(|first| first == *cmd);
+                                    let installed = detected.iter().any(|item| item == cmd);
+                                    let target_cmd = (*cmd).to_owned();
+                                    Button::new(("dock-ai-preset", idx))
+                                        .ghost()
+                                        .h_6()
+                                        .px_2()
+                                        .selected(is_selected)
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .text_xs()
+                                                .when(installed, |pill| {
+                                                    pill.child(
+                                                        div()
+                                                            .size(px(5.))
+                                                            .rounded_full()
+                                                            .bg(tokens.success),
+                                                    )
+                                                })
+                                                .child(*label),
+                                        )
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.select_ai_cli(target_cmd.clone(), window, cx);
+                                        }))
+                                },
+                            ))
+                            .child(
+                                div().w(px(190.)).child(
+                                    Input::new(&self.dock.ai_command_input)
+                                        .aria_label("AI CLI command to exec"),
+                                ),
+                            )
+                            .child(
+                                Button::new("dock-ai-exec")
+                                    .ghost()
+                                    .h_6()
+                                    .label("Exec")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let cmd =
+                                            this.dock.ai_command_input.read(cx).value().to_string();
+                                        this.select_ai_cli(cmd, window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(self.dock_terminal_actions(tab, running, has_session, cx))
+            }
+        };
+
         div()
             .size_full()
+            .min_h_0()
             .flex()
-            .items_center()
-            .justify_center()
-            .p_4()
+            .flex_col()
+            .gap_1p5()
+            .child(toolbar)
+            .when_some(
+                match &state.phase {
+                    LocalTerminalPhase::Failed(err) => Some(err.clone()),
+                    _ => None,
+                },
+                |col, message| {
+                    col.child(
+                        Alert::error(("dock-pty-error", tab as usize), message)
+                            .title("Local terminal error"),
+                    )
+                },
+            )
             .child(
                 div()
-                    .w_full()
-                    .max_w(px(460.))
-                    .px_6()
-                    .py_5()
+                    .id(("dock-terminal-surface", tab as usize))
+                    .flex_1()
+                    .min_h(px(80.))
+                    .relative()
                     .rounded_lg()
-                    .bg(tokens.pane)
+                    .overflow_hidden()
+                    .bg(palette.bg)
                     .border_1()
-                    .border_color(tokens.hairline)
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_2p5()
-                    .child(meta_chip(badge, cx))
-                    .child(
-                        div()
-                            .text_base()
-                            .font_semibold()
-                            .text_color(tokens.text)
-                            .child(title),
+                    .border_color(if focused && running {
+                        tokens.accent
+                    } else {
+                        tokens.hairline
+                    })
+                    .track_focus(&state.focus)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.dock.terminal_state(tab).focus.focus(window, cx);
+                            cx.notify();
+                        }),
                     )
+                    .on_key_down(cx.listener(move |this, event, window, cx| {
+                        this.handle_dock_terminal_key_down(tab, event, window, cx);
+                    }))
                     .child(
                         div()
-                            .text_center()
+                            .id(("dock-terminal-output", tab as usize))
+                            .size_full()
+                            .overflow_scroll()
+                            .track_scroll(&state.scroll)
+                            .px_3()
+                            .py_2()
+                            .font_family("monospace")
                             .text_xs()
-                            .line_height(px(18.))
-                            .text_color(tokens.muted)
-                            .child(description),
+                            .flex()
+                            .flex_col()
+                            .when(vt_rows.is_empty(), |term| {
+                                term.child(div().text_color(tokens.muted).child(match tab {
+                                    DockTab::Terminal => "Starting local shell…".to_owned(),
+                                    DockTab::Ai => {
+                                        format!("Launching `exec {}`…", self.dock.ai_command)
+                                    }
+                                }))
+                            })
+                            .children(render_rows(&vt_rows)),
                     )
-                    .child(
-                        div().pt_1().child(
-                            Button::new(SharedString::from(format!("dock-cta-{badge}")))
-                                .icon(icon)
-                                .label(cta_label)
-                                .disabled(disabled)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.show_kind(ResourceKind::Pods, window, cx);
-                                })),
-                        ),
-                    ),
+                    .child(Scrollbar::new(&state.scroll)),
             )
             .into_any_element()
+    }
+
+    fn dock_terminal_actions(
+        &self,
+        tab: DockTab,
+        running: bool,
+        has_session: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                Button::new(("dock-pty-restart", tab as usize))
+                    .ghost()
+                    .h_6()
+                    .icon(IconName::RefreshCw)
+                    .label(if running { "Restart" } else { "Start" })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let cmd = match tab {
+                            DockTab::Terminal => None,
+                            DockTab::Ai => Some(this.dock.ai_command.clone()),
+                        };
+                        this.launch_dock_pty(tab, cmd, window, cx);
+                    })),
+            )
+            .child(
+                Button::new(("dock-pty-ctrl-c", tab as usize))
+                    .ghost()
+                    .h_6()
+                    .label("Ctrl+C")
+                    .disabled(!running)
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        if let Some(session) = this.dock.terminal_state(tab).session.as_ref() {
+                            session.write_bytes(vec![0x03]);
+                        }
+                    })),
+            )
+            .child(
+                Button::new(("dock-pty-paste", tab as usize))
+                    .ghost()
+                    .h_6()
+                    .label("Paste")
+                    .disabled(!running)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.paste_into_dock_terminal(tab, cx);
+                    })),
+            )
+            .child(
+                Button::new(("dock-pty-copy", tab as usize))
+                    .ghost()
+                    .h_6()
+                    .icon(IconName::Copy)
+                    .label("Copy")
+                    .disabled(!has_session)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.copy_dock_terminal(tab, window, cx);
+                    })),
+            )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DockTab, WorkbenchDock};
+    use super::{DockTab, compute_grid_size};
+    use gpui_kit::{Size, px};
 
     #[test]
-    fn dock_tabs_open_close_and_collapse_cleanly() {
-        let mut dock = WorkbenchDock::default();
-        assert!(dock.open);
-        assert_eq!(dock.tabs, [DockTab::Terminal, DockTab::Ai]);
+    fn grid_size_stays_within_sane_pty_bounds() {
+        let (cols, rows) = compute_grid_size(
+            Size {
+                width: px(1280.),
+                height: px(800.),
+            },
+            px(220.),
+            px(300.),
+        );
+        assert!((80..=200).contains(&cols));
+        assert!((8..=30).contains(&rows));
 
-        dock.close_tab(DockTab::Ai);
-        assert!(dock.open);
-        assert_eq!(dock.active, DockTab::Terminal);
+        let (min_cols, min_rows) = compute_grid_size(
+            Size {
+                width: px(400.),
+                height: px(400.),
+            },
+            px(220.),
+            px(160.),
+        );
+        assert!(min_cols >= 40);
+        assert!(min_rows >= 6);
+    }
 
-        dock.close_tab(DockTab::Terminal);
-        assert!(!dock.open);
-        assert!(dock.tabs.is_empty());
-
-        dock.add_tab();
-        assert!(dock.open);
-        assert_eq!(dock.active, DockTab::Terminal);
+    #[test]
+    fn dock_tab_labels_are_distinct() {
+        assert_eq!(DockTab::Terminal.label(), "Terminal");
+        assert_eq!(DockTab::Ai.label(), "AI");
     }
 }

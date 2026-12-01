@@ -7,7 +7,7 @@ use k8s_openapi::serde::Deserialize;
 use kube::{
     Client, Config,
     api::{Request, WatchParams},
-    discovery::verbs,
+    discovery::{Scope, verbs},
 };
 use serde_json::Value;
 use thiserror::Error;
@@ -22,8 +22,8 @@ use crate::{
 
 use super::{
     GenericObjectSummary, GenericResourceError, ListSnapshot, MAX_METADATA_BYTES, MAX_TOTAL_ITEMS,
-    ObjectDisplayMeta, ObjectIdentity, collection, extract_display_meta, list_snapshot,
-    object_display_key, summarize,
+    ObjectDisplayMeta, ObjectIdentity, collection_scoped, extract_display_meta, list_snapshot,
+    object_display_key, summarize_scoped,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -119,6 +119,17 @@ pub async fn watch_objects(
     }
 }
 
+pub async fn watch_objects_all_namespaces(
+    config: Config,
+    resource: &DiscoveredResource,
+    updates: watch::Sender<ObjectWatchState>,
+) -> Result<(), Arc<ObjectWatchError>> {
+    match client(config) {
+        Ok(client) => watch_all_namespaces_with_client(&client, resource, updates).await,
+        Err(error) => Err(fail(&updates, GenericResourceError::from(error).into())),
+    }
+}
+
 fn fail(
     updates: &watch::Sender<ObjectWatchState>,
     error: ObjectWatchError,
@@ -133,10 +144,29 @@ pub(crate) async fn watch_with_client(
     resource: &DiscoveredResource,
     updates: watch::Sender<ObjectWatchState>,
 ) -> Result<(), Arc<ObjectWatchError>> {
+    watch_scoped_with_client(client, resource, false, updates).await
+}
+
+pub(crate) async fn watch_all_namespaces_with_client(
+    client: &Client,
+    resource: &DiscoveredResource,
+    updates: watch::Sender<ObjectWatchState>,
+) -> Result<(), Arc<ObjectWatchError>> {
+    watch_scoped_with_client(client, resource, true, updates).await
+}
+
+async fn watch_scoped_with_client(
+    client: &Client,
+    resource: &DiscoveredResource,
+    all_namespaces: bool,
+    updates: watch::Sender<ObjectWatchState>,
+) -> Result<(), Arc<ObjectWatchError>> {
     tokio::select! {
         biased;
         () = updates.closed() => Ok(()),
-        result = run(client, resource, &updates) => result.map_err(|error| fail(&updates, error)),
+        result = run(client, resource, all_namespaces, &updates) => {
+            result.map_err(|error| fail(&updates, error))
+        }
     }
 }
 
@@ -158,7 +188,10 @@ impl Cache {
             objects: snapshot
                 .objects
                 .into_iter()
-                .map(|object| (object.name.clone(), object))
+                .map(|object| {
+                    let key = object_display_key(object.namespace.as_deref(), &object.name);
+                    (key, object)
+                })
                 .collect(),
             display: snapshot.display,
             version: Some(version),
@@ -181,16 +214,16 @@ impl Cache {
         object: GenericObjectSummary,
         meta: ObjectDisplayMeta,
     ) -> Result<bool, ObjectWatchError> {
-        let old = self.objects.get(&object.name);
-        let same_identity = old == Some(&object);
         let display_key = object_display_key(object.namespace.as_deref(), &object.name);
+        let old = self.objects.get(&display_key);
+        let same_identity = old == Some(&object);
         match change {
             Change::Deleted => {
                 if !same_identity {
                     return Ok(false);
                 }
                 self.metadata_bytes -= object.metadata_bytes();
-                self.objects.remove(&object.name);
+                self.objects.remove(&display_key);
                 self.display.remove(&display_key);
             }
             Change::Modified => {
@@ -222,7 +255,7 @@ impl Cache {
                     return Err(ObjectWatchError::SnapshotTooLarge);
                 }
                 self.metadata_bytes = metadata_bytes;
-                self.objects.insert(object.name.clone(), object);
+                self.objects.insert(display_key.clone(), object);
                 self.display.insert(display_key, meta);
             }
         }
@@ -233,9 +266,10 @@ impl Cache {
 async fn run(
     client: &Client,
     resource: &DiscoveredResource,
+    all_namespaces: bool,
     updates: &watch::Sender<ObjectWatchState>,
 ) -> Result<(), ObjectWatchError> {
-    let (request, namespace) = collection(client, resource, verbs::WATCH)?;
+    let (request, namespace) = collection_scoped(client, resource, verbs::WATCH, all_namespaces)?;
     if !resource.read_verbs.contains(&verbs::LIST) {
         return Err(GenericResourceError::UnsupportedVerb(verbs::LIST).into());
     }
@@ -243,10 +277,18 @@ async fn run(
     let mut backoff = MIN_BACKOFF;
     loop {
         let started = Instant::now();
-        let error = watch_once(client, resource, &request, namespace, &mut cache, updates)
-            .await
-            .err()
-            .unwrap_or(ObjectWatchError::Disconnected);
+        let error = watch_once(
+            client,
+            resource,
+            &request,
+            namespace,
+            all_namespaces,
+            &mut cache,
+            updates,
+        )
+        .await
+        .err()
+        .unwrap_or(ObjectWatchError::Disconnected);
         if !error.retryable() {
             return Err(error);
         }
@@ -267,11 +309,12 @@ async fn watch_once(
     resource: &DiscoveredResource,
     request: &Request,
     namespace: Option<&str>,
+    all_namespaces: bool,
     cache: &mut Cache,
     updates: &watch::Sender<ObjectWatchState>,
 ) -> Result<(), ObjectWatchError> {
     if cache.version.is_none() {
-        *cache = Cache::from_list(list_snapshot(client, resource).await?)?;
+        *cache = Cache::from_list(list_snapshot(client, resource, all_namespaces).await?)?;
         cache.publish(updates);
     }
     let version = cache
@@ -286,8 +329,9 @@ async fn watch_once(
         return Err(status_error(response.status().as_u16()));
     }
     updates.send_modify(|state| state.status = ObjectWatchStatus::Live);
+    let any_namespace = all_namespaces && matches!(resource.scope, Scope::Namespaced);
     watch_stream::read_events(response.into_body(), |line| {
-        apply_event(line, resource, namespace, cache, updates)
+        apply_event(line, resource, namespace, any_namespace, cache, updates)
     })
     .await
 }
@@ -325,6 +369,7 @@ fn apply_event(
     line: &[u8],
     resource: &DiscoveredResource,
     namespace: Option<&str>,
+    any_namespace: bool,
     cache: &mut Cache,
     updates: &watch::Sender<ObjectWatchState>,
 ) -> Result<(), ObjectWatchError> {
@@ -336,11 +381,12 @@ fn apply_event(
         Event::Bookmark(item) => {
             if item.api_version.as_deref() != Some(resource.api.api_version.as_str())
                 || item.kind.as_deref() != Some(resource.api.kind.as_str())
-                || item
-                    .metadata
-                    .namespace
-                    .as_deref()
-                    .is_some_and(|ns| Some(ns) != namespace)
+                || (!any_namespace
+                    && item
+                        .metadata
+                        .namespace
+                        .as_deref()
+                        .is_some_and(|ns| Some(ns) != namespace))
             {
                 return Err(ObjectWatchError::InvalidResponse);
             }
@@ -361,7 +407,7 @@ fn apply_event(
     let mut item =
         ObjectIdentity::deserialize(&raw).map_err(|_| ObjectWatchError::InvalidResponse)?;
     let version = checked_version(item.metadata.resource_version.take())?;
-    let object = summarize(item, &resource.api, namespace, false)
+    let object = summarize_scoped(item, &resource.api, namespace, any_namespace, false)
         .map_err(|_| ObjectWatchError::InvalidResponse)?;
     if object.uid.is_none() {
         return Err(ObjectWatchError::InvalidResponse);

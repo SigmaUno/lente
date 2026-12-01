@@ -154,6 +154,16 @@ pub async fn watch_deployments(
     }
 }
 
+pub async fn watch_deployments_all_namespaces(
+    config: Config,
+    updates: watch::Sender<ResourceWatchState<DeploymentSummary>>,
+) {
+    match client(config) {
+        Ok(client) => watch_deployments_all_namespaces_with_client(&client, updates).await,
+        Err(err) => publish_failed(&updates, err.to_string()),
+    }
+}
+
 pub(crate) async fn watch_deployments_with_client(
     client: &Client,
     updates: watch::Sender<ResourceWatchState<DeploymentSummary>>,
@@ -162,6 +172,20 @@ pub(crate) async fn watch_deployments_with_client(
     watch_typed_resource::<Deployment, DeploymentSummary>(
         client,
         Some(&namespace),
+        |item| Some(resources::deployment_summary(item)),
+        POLL_FALLBACK_INTERVAL,
+        updates,
+    )
+    .await;
+}
+
+pub(crate) async fn watch_deployments_all_namespaces_with_client(
+    client: &Client,
+    updates: watch::Sender<ResourceWatchState<DeploymentSummary>>,
+) {
+    watch_typed_resource::<Deployment, DeploymentSummary>(
+        client,
+        None,
         |item| Some(resources::deployment_summary(item)),
         POLL_FALLBACK_INTERVAL,
         updates,
@@ -179,6 +203,16 @@ pub async fn watch_services(
     }
 }
 
+pub async fn watch_services_all_namespaces(
+    config: Config,
+    updates: watch::Sender<ResourceWatchState<ServiceSummary>>,
+) {
+    match client(config) {
+        Ok(client) => watch_services_all_namespaces_with_client(&client, updates).await,
+        Err(err) => publish_failed(&updates, err.to_string()),
+    }
+}
+
 pub(crate) async fn watch_services_with_client(
     client: &Client,
     updates: watch::Sender<ResourceWatchState<ServiceSummary>>,
@@ -187,6 +221,20 @@ pub(crate) async fn watch_services_with_client(
     watch_typed_resource::<Service, ServiceSummary>(
         client,
         Some(&namespace),
+        |item| Some(resources::service_summary(item)),
+        POLL_FALLBACK_INTERVAL,
+        updates,
+    )
+    .await;
+}
+
+pub(crate) async fn watch_services_all_namespaces_with_client(
+    client: &Client,
+    updates: watch::Sender<ResourceWatchState<ServiceSummary>>,
+) {
+    watch_typed_resource::<Service, ServiceSummary>(
+        client,
+        None,
         |item| Some(resources::service_summary(item)),
         POLL_FALLBACK_INTERVAL,
         updates,
@@ -612,10 +660,15 @@ fn checked_object_name<K: Resource>(item: &K, expected_namespace: Option<&str>) 
         .as_deref()
         .filter(|name| !name.is_empty() && dns_subdomain(name))?;
     let declared_ns = meta.namespace.as_deref().filter(|ns| !ns.is_empty());
-    if declared_ns != expected_namespace {
-        return None;
+    match (expected_namespace, declared_ns) {
+        (Some(expected), Some(actual)) if expected == actual => Some(name.to_owned()),
+        (Some(_), _) => None,
+        (None, Some(actual)) => {
+            validate_namespace(actual).ok()?;
+            Some(format!("{actual}/{name}"))
+        }
+        (None, None) => Some(name.to_owned()),
     }
-    Some(name.to_owned())
 }
 
 /// Metadata-only Secret/Helm watch that NEVER requests full Secret payloads.

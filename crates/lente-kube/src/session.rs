@@ -111,6 +111,13 @@ impl KubeSession {
         pod_watch::watch_pods(&self.client, updates).await
     }
 
+    pub async fn watch_pods_all_namespaces(
+        &self,
+        updates: tokio::sync::watch::Sender<PodWatchState>,
+    ) -> Result<(), PodWatchError> {
+        pod_watch::watch_pods_all_namespaces(&self.client, updates).await
+    }
+
     pub async fn watch_deployments(
         &self,
         updates: tokio::sync::watch::Sender<ResourceWatchState<DeploymentSummary>>,
@@ -118,11 +125,25 @@ impl KubeSession {
         resource_watch::watch_deployments_with_client(&self.client, updates).await
     }
 
+    pub async fn watch_deployments_all_namespaces(
+        &self,
+        updates: tokio::sync::watch::Sender<ResourceWatchState<DeploymentSummary>>,
+    ) {
+        resource_watch::watch_deployments_all_namespaces_with_client(&self.client, updates).await
+    }
+
     pub async fn watch_services(
         &self,
         updates: tokio::sync::watch::Sender<ResourceWatchState<ServiceSummary>>,
     ) {
         resource_watch::watch_services_with_client(&self.client, updates).await
+    }
+
+    pub async fn watch_services_all_namespaces(
+        &self,
+        updates: tokio::sync::watch::Sender<ResourceWatchState<ServiceSummary>>,
+    ) {
+        resource_watch::watch_services_all_namespaces_with_client(&self.client, updates).await
     }
 
     pub async fn watch_namespaces(
@@ -298,12 +319,33 @@ impl KubeSession {
         generic_resources::list_with_display(&self.client, resource).await
     }
 
+    pub async fn list_objects_all_namespaces_with_display(
+        &self,
+        resource: &DiscoveredResource,
+    ) -> Result<
+        (
+            Vec<GenericObjectSummary>,
+            std::collections::HashMap<String, generic_resources::ObjectDisplayMeta>,
+        ),
+        GenericResourceError,
+    > {
+        generic_resources::list_all_namespaces_with_display(&self.client, resource).await
+    }
+
     pub async fn watch_objects(
         &self,
         resource: &DiscoveredResource,
         updates: tokio::sync::watch::Sender<ObjectWatchState>,
     ) -> Result<(), std::sync::Arc<ObjectWatchError>> {
         generic_resources::watch_with_client(&self.client, resource, updates).await
+    }
+
+    pub async fn watch_objects_all_namespaces(
+        &self,
+        resource: &DiscoveredResource,
+        updates: tokio::sync::watch::Sender<ObjectWatchState>,
+    ) -> Result<(), std::sync::Arc<ObjectWatchError>> {
+        generic_resources::watch_all_namespaces_with_client(&self.client, resource, updates).await
     }
 
     pub async fn get_object_yaml(

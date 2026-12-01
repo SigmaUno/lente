@@ -70,8 +70,9 @@ impl TableSort {
 pub(super) fn sort_pods(items: &mut [&PodSummary], sort: TableSort) {
     items.sort_by(|left, right| {
         let primary = match sort.column {
-            1 => left.status.cmp(&right.status),
-            2 => left.restarts.cmp(&right.restarts),
+            1 => left.namespace.cmp(&right.namespace),
+            2 => left.status.cmp(&right.status),
+            3 => left.restarts.cmp(&right.restarts),
             _ => left.name.cmp(&right.name),
         };
         sort.direction
@@ -83,9 +84,11 @@ pub(super) fn sort_pods(items: &mut [&PodSummary], sort: TableSort) {
 pub(super) fn sort_deployments(items: &mut [&DeploymentSummary], sort: TableSort) {
     items.sort_by(|left, right| {
         let primary = match sort.column {
-            1 => left.desired_replicas.cmp(&right.desired_replicas),
+            1 => left.namespace.cmp(&right.namespace),
             2 => left.ready_replicas.cmp(&right.ready_replicas),
-            3 => left.available_replicas.cmp(&right.available_replicas),
+            3 => left.desired_replicas.cmp(&right.desired_replicas),
+            4 => left.creation_timestamp.cmp(&right.creation_timestamp),
+            5 => left.conditions.cmp(&right.conditions),
             _ => left.name.cmp(&right.name),
         };
         sort.direction
@@ -97,9 +100,14 @@ pub(super) fn sort_deployments(items: &mut [&DeploymentSummary], sort: TableSort
 pub(super) fn sort_services(items: &mut [&ServiceSummary], sort: TableSort) {
     items.sort_by(|left, right| {
         let primary = match sort.column {
-            1 => left.service_type.cmp(&right.service_type),
-            2 => service_address(left).cmp(service_address(right)),
-            3 => service_ports(&left.ports).cmp(&service_ports(&right.ports)),
+            1 => left.namespace.cmp(&right.namespace),
+            2 => left.service_type.cmp(&right.service_type),
+            3 => service_address(left).cmp(service_address(right)),
+            4 => service_ports(&left.ports).cmp(&service_ports(&right.ports)),
+            5 => left.external_ips.cmp(&right.external_ips),
+            6 => left.selector.cmp(&right.selector),
+            7 => left.creation_timestamp.cmp(&right.creation_timestamp),
+            8 => left.status.cmp(&right.status),
             _ => left.name.cmp(&right.name),
         };
         sort.direction
@@ -259,13 +267,13 @@ mod tests {
             },
         ];
         let mut refs: Vec<_> = pods.iter().collect();
-        sort_pods(&mut refs, TableSort::new(2, SortDirection::Descending));
+        sort_pods(&mut refs, TableSort::new(3, SortDirection::Descending));
         assert_eq!(
             refs.iter().map(|pod| pod.name.as_str()).collect::<Vec<_>>(),
             ["api", "web-a", "web-b"]
         );
 
-        sort_pods(&mut refs, TableSort::new(1, SortDirection::Ascending));
+        sort_pods(&mut refs, TableSort::new(2, SortDirection::Ascending));
         assert_eq!(
             refs.iter().map(|pod| pod.name.as_str()).collect::<Vec<_>>(),
             ["web-a", "api", "web-b"]
@@ -281,6 +289,7 @@ mod tests {
                 desired_replicas: 2,
                 ready_replicas: 2,
                 available_replicas: 2,
+                ..Default::default()
             },
             DeploymentSummary {
                 name: "large".into(),
@@ -288,10 +297,11 @@ mod tests {
                 desired_replicas: 10,
                 ready_replicas: 8,
                 available_replicas: 8,
+                ..Default::default()
             },
         ];
         let mut refs: Vec<_> = deployments.iter().collect();
-        sort_deployments(&mut refs, TableSort::new(1, SortDirection::Descending));
+        sort_deployments(&mut refs, TableSort::new(3, SortDirection::Descending));
         assert_eq!(
             refs.iter()
                 .map(|item| item.name.as_str())

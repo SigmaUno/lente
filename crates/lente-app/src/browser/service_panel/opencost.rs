@@ -466,6 +466,7 @@ mod tests {
                 node_port: None,
             })
             .into(),
+            ..Default::default()
         };
         let selection = service.clone();
         assert_eq!(
