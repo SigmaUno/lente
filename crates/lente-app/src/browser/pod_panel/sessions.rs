@@ -1,5 +1,3 @@
-use std::collections::VecDeque;
-
 use gpui_kit::component::{
     ActiveTheme, Disableable, IconName, Selectable,
     alert::Alert,
@@ -16,12 +14,14 @@ use lente_kube::pod_session::{
 };
 
 use super::{Details, PodPanel, run_on_tokio};
-use crate::browser::resources::status_pill;
+use crate::ui::{
+    SurfaceTokens, meta_chip, status_chip,
+    terminal::{TerminalEmulator, TerminalPalette, key_down_to_vt_bytes, render_rows},
+    toast_success,
+};
 
 pub(super) const SESSIONS_TAB: usize = 7;
 
-const MAX_LINES: usize = 2_000;
-const MAX_LINE_BYTES: usize = 4_096;
 const SIZE_PRESETS: [(u16, u16, &str); 3] =
     [(80, 24, "80×24"), (120, 36, "120×36"), (160, 48, "160×48")];
 
@@ -62,129 +62,6 @@ impl SessionPhase {
     }
 }
 
-#[derive(Default)]
-struct TerminalBuffer {
-    lines: VecDeque<String>,
-    current: String,
-    ansi: AnsiStripper,
-}
-
-impl TerminalBuffer {
-    fn clear(&mut self) {
-        self.lines.clear();
-        self.current.clear();
-        self.ansi = AnsiStripper::default();
-    }
-
-    fn push(&mut self, stream: OutputStream, text: &str) {
-        let cleaned = self.ansi.strip(text);
-        if cleaned.is_empty() {
-            return;
-        }
-        let prefix = match stream {
-            OutputStream::Stdout => "",
-            OutputStream::Stderr => "[stderr] ",
-        };
-        if self.current.is_empty() && !prefix.is_empty() {
-            self.current.push_str(prefix);
-        }
-        for ch in cleaned.chars() {
-            match ch {
-                '\n' => {
-                    let line = std::mem::take(&mut self.current);
-                    self.push_line(line);
-                }
-                '\r' => {
-                    self.current.clear();
-                }
-                '\x08' => {
-                    self.current.pop();
-                }
-                c if c.is_control() && c != '\t' => {}
-                c => {
-                    if self.current.len() < MAX_LINE_BYTES {
-                        self.current.push(c);
-                    }
-                }
-            }
-        }
-    }
-
-    fn push_line(&mut self, line: String) {
-        if self.lines.len() >= MAX_LINES {
-            self.lines.pop_front();
-        }
-        self.lines.push_back(line);
-    }
-
-    fn visible_lines(&self) -> Vec<String> {
-        let mut out: Vec<String> = self.lines.iter().cloned().collect();
-        if !self.current.is_empty() {
-            out.push(self.current.clone());
-        }
-        out
-    }
-
-    fn text(&self) -> String {
-        self.visible_lines().join("\n")
-    }
-}
-
-/// Strips CSI/OSC ANSI escape sequences across chunk boundaries so interactive
-/// shell output renders cleanly in plain monospace text.
-#[derive(Default)]
-struct AnsiStripper {
-    state: AnsiState,
-}
-
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum AnsiState {
-    #[default]
-    Normal,
-    Esc,
-    Csi,
-    Osc,
-    OscEsc,
-}
-
-impl AnsiStripper {
-    fn strip(&mut self, input: &str) -> String {
-        let mut out = String::with_capacity(input.len());
-        for ch in input.chars() {
-            match self.state {
-                AnsiState::Normal => {
-                    if ch == '\x1b' {
-                        self.state = AnsiState::Esc;
-                    } else {
-                        out.push(ch);
-                    }
-                }
-                AnsiState::Esc => match ch {
-                    '[' => self.state = AnsiState::Csi,
-                    ']' => self.state = AnsiState::Osc,
-                    _ => self.state = AnsiState::Normal,
-                },
-                AnsiState::Csi => {
-                    if ('@'..='~').contains(&ch) {
-                        self.state = AnsiState::Normal;
-                    }
-                }
-                AnsiState::Osc => {
-                    if ch == '\x07' {
-                        self.state = AnsiState::Normal;
-                    } else if ch == '\x1b' {
-                        self.state = AnsiState::OscEsc;
-                    }
-                }
-                AnsiState::OscEsc => {
-                    self.state = AnsiState::Normal;
-                }
-            }
-        }
-        out
-    }
-}
-
 pub(super) struct SessionView {
     mode: ModeKind,
     tty: bool,
@@ -192,12 +69,13 @@ pub(super) struct SessionView {
     rows: u16,
     command_input: Entity<InputState>,
     stdin_input: Entity<InputState>,
+    terminal_focus: FocusHandle,
     container: Option<String>,
     phase: SessionPhase,
     handle: Option<PodSessionHandle>,
     task: Option<Task<()>>,
     revision: u64,
-    buffer: TerminalBuffer,
+    emulator: TerminalEmulator,
     scroll: ScrollHandle,
     _subscriptions: [Subscription; 1],
 }
@@ -210,26 +88,30 @@ impl SessionView {
                 .placeholder("/bin/sh")
         });
         let stdin_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Send command line and press Enter…")
+            InputState::new(window, cx)
+                .placeholder("Or send a line here (clicking the terminal types directly)…")
         });
         let sub = cx.subscribe_in(&stdin_input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.send_session_line(window, cx);
             }
         });
+        let cols = 120;
+        let rows = 36;
         Self {
             mode: ModeKind::Exec,
             tty: true,
-            cols: 120,
-            rows: 36,
+            cols,
+            rows,
             command_input,
             stdin_input,
+            terminal_focus: cx.focus_handle().tab_stop(true),
             container: None,
             phase: SessionPhase::Idle,
             handle: None,
             task: None,
             revision: 0,
-            buffer: TerminalBuffer::default(),
+            emulator: TerminalEmulator::new(cols, rows),
             scroll: ScrollHandle::default(),
             _subscriptions: [sub],
         }
@@ -262,7 +144,7 @@ fn parse_command_args(raw: &str) -> Result<Vec<String>, &'static str> {
 }
 
 impl PodPanel {
-    fn session_connect(&mut self, cx: &mut Context<Self>) {
+    fn session_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(uid) = self.verified_action_uid().map(str::to_owned) else {
             self.session.phase = SessionPhase::Failed(
                 "Pod identity could not be verified. Select the Pod again from the list.".into(),
@@ -298,8 +180,12 @@ impl PodPanel {
             ModeKind::Attach => SessionMode::Attach,
         };
 
+        let tty = self.session.tty;
         self.session.cancel();
-        self.session.buffer.clear();
+        self.session.emulator.clear();
+        self.session
+            .emulator
+            .resize(self.session.cols, self.session.rows);
         self.session.phase = SessionPhase::Connecting;
         let revision = self.session.revision;
         let request = PodSessionRequest {
@@ -310,13 +196,13 @@ impl PodPanel {
                 container,
             },
             mode,
-            tty: self.session.tty,
+            tty,
             cols: self.session.cols,
             rows: self.session.rows,
         };
         let access = self.access.clone();
         let opened = run_on_tokio(&self.runtime, access.open_pod_session(request));
-        self.session.task = Some(cx.spawn(async move |this, cx| {
+        self.session.task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = match opened.await {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(error)) => {
@@ -344,12 +230,13 @@ impl PodPanel {
 
             let (handle, mut events) = result;
             let accepted = this
-                .update(cx, |this, cx| {
+                .update_in(cx, |this, window, cx| {
                     if this.session.revision != revision {
                         return false;
                     }
                     this.session.handle = Some(handle);
                     this.session.phase = SessionPhase::Connected;
+                    this.session.terminal_focus.focus(window, cx);
                     cx.notify();
                     true
                 })
@@ -366,8 +253,17 @@ impl PodPanel {
                         }
                         match event {
                             PodSessionEvent::Output { stream, text } => {
-                                this.session.buffer.push(stream, &text);
-                                this.session.scroll.scroll_to_bottom();
+                                match stream {
+                                    OutputStream::Stdout => {
+                                        this.session.emulator.advance(text.as_bytes());
+                                    }
+                                    OutputStream::Stderr => {
+                                        this.session.emulator.advance_stderr(text.as_bytes(), tty);
+                                    }
+                                }
+                                if !this.session.emulator.alt_screen() {
+                                    this.session.scroll.scroll_to_bottom();
+                                }
                                 cx.notify();
                                 true
                             }
@@ -403,13 +299,33 @@ impl PodPanel {
         cx.notify();
     }
 
+    fn handle_terminal_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.session.terminal_focus.is_focused(window) {
+            return;
+        }
+        let Some(handle) = &self.session.handle else {
+            return;
+        };
+        let app_cursor = self.session.emulator.app_cursor_mode();
+        if let Some(bytes) = key_down_to_vt_bytes(event, app_cursor) {
+            let _ = handle.try_send_input(bytes);
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
     fn send_session_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(handle) = &self.session.handle else {
             return;
         };
         let line = self.session.stdin_input.read(cx).value();
         let mut bytes = line.as_bytes().to_vec();
-        bytes.push(b'\n');
+        bytes.push(if self.session.tty { b'\r' } else { b'\n' });
         if handle.try_send_input(bytes).is_ok() {
             self.session.stdin_input.update(cx, |input, cx| {
                 input.set_value("", window, cx);
@@ -428,14 +344,16 @@ impl PodPanel {
     fn apply_session_size(&mut self, cols: u16, rows: u16, cx: &mut Context<Self>) {
         self.session.cols = cols;
         self.session.rows = rows;
+        self.session.emulator.resize(cols, rows);
         if let Some(handle) = &self.session.handle {
             let _ = handle.try_resize(cols, rows);
         }
         cx.notify();
     }
 
-    pub(super) fn session_view(&self, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn session_view(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
+        let tokens = SurfaceTokens::from_app(cx);
         let active = self.session.phase.active();
         let connected = self.session.phase == SessionPhase::Connected;
         let container_label = self
@@ -457,7 +375,17 @@ impl PodPanel {
         };
         let verified =
             matches!(&self.details, Details::Ready { .. }) && self.verified_action_uid().is_some();
-        let lines = self.session.buffer.visible_lines();
+        let palette = TerminalPalette::from_app(cx);
+        let has_output = self.session.emulator.has_output();
+        let terminal_focused = self.session.terminal_focus.is_focused(window);
+        let alt_screen = self.session.emulator.alt_screen();
+        let vt_rows = if has_output || connected {
+            self.session
+                .emulator
+                .snapshot_rows(&palette, connected && terminal_focused)
+        } else {
+            Vec::new()
+        };
 
         div()
             .flex_1()
@@ -469,10 +397,10 @@ impl PodPanel {
                 div()
                     .px_3()
                     .py_2()
-                    .rounded_md()
-                    .bg(theme.sidebar)
+                    .rounded_lg()
+                    .bg(tokens.pane)
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(tokens.hairline)
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -481,28 +409,34 @@ impl PodPanel {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .text_color(tokens.muted)
                             .child(
                                 div()
                                     .flex()
-                                    .text_color(theme.primary)
+                                    .text_color(tokens.accent)
                                     .child(IconName::SquareTerminal),
                             )
                             .child(format!(
-                                "{} · {}/{} · container {} · {} ({}×{})",
+                                "{} · {}/{} · {}",
                                 self.access.context_name(),
                                 self.access.namespace_name(),
                                 self.target.name,
                                 container_label,
-                                mode_label,
-                                self.session.cols,
-                                self.session.rows
-                            )),
+                            ))
+                            .child(meta_chip(
+                                format!(
+                                    "{} · VT100 {}×{}",
+                                    mode_label, self.session.cols, self.session.rows
+                                ),
+                                cx,
+                            ))
+                            .when(alt_screen, |bar| bar.child(meta_chip("Alt screen", cx))),
                     )
-                    .child(status_pill(self.session.phase.label(), phase_color)),
+                    .child(status_chip(self.session.phase.label(), phase_color)),
             )
             .child(
                 div()
@@ -588,8 +522,8 @@ impl PodPanel {
                                 "Reconnect"
                             })
                             .disabled(!verified || self.available_containers.is_empty())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.session_connect(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.session_connect(window, cx);
                             }))
                     })
                     .child(
@@ -597,11 +531,17 @@ impl PodPanel {
                             .ghost()
                             .icon(IconName::Copy)
                             .label("Copy")
-                            .disabled(lines.is_empty())
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .disabled(!has_output)
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
-                                    this.session.buffer.text(),
+                                    this.session.emulator.extract_plain_text(),
                                 ));
+                                toast_success(
+                                    "Terminal copied",
+                                    "Copied terminal scrollback to clipboard.",
+                                    window,
+                                    cx,
+                                );
                             })),
                     ),
             )
@@ -622,13 +562,26 @@ impl PodPanel {
             .child(
                 div()
                     .flex_1()
-                    .min_h(px(140.))
+                    .min_h(px(160.))
                     .relative()
-                    .rounded_md()
+                    .rounded_lg()
                     .overflow_hidden()
-                    .bg(theme.sidebar)
+                    .bg(palette.bg)
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(if terminal_focused && connected {
+                        tokens.accent
+                    } else {
+                        tokens.hairline
+                    })
+                    .track_focus(&self.session.terminal_focus)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.session.terminal_focus.focus(window, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .on_key_down(cx.listener(Self::handle_terminal_key_down))
                     .child(
                         div()
                             .id("pod-session-output")
@@ -640,21 +593,14 @@ impl PodPanel {
                             .text_xs()
                             .flex()
                             .flex_col()
-                            .gap_0p5()
-                            .when(lines.is_empty(), |term| {
+                            .when(vt_rows.is_empty(), |term| {
                                 term.child(
                                     div()
-                                        .text_color(theme.muted_foreground)
-                                        .child("Session output appears here. Interactive sessions stay separate from AI evidence and close automatically when you leave this Pod or context."),
+                                        .text_color(tokens.muted)
+                                        .child("Alacritty VT100 terminal ready. Connect to start an interactive shell with full ANSI color, cursor control, and direct keyboard input. Sessions stay separate from AI evidence and close when you leave this Pod or context."),
                                 )
                             })
-                            .children(lines.into_iter().map(|line| {
-                                div().whitespace_nowrap().child(if line.is_empty() {
-                                    " ".to_owned()
-                                } else {
-                                    line
-                                })
-                            })),
+                            .children(render_rows(&vt_rows)),
                     )
                     .child(Scrollbar::new(&self.session.scroll)),
             )
@@ -703,31 +649,7 @@ impl PodPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{AnsiStripper, MAX_LINES, OutputStream, TerminalBuffer, parse_command_args};
-
-    #[test]
-    fn ansi_stripper_handles_csi_osc_and_split_sequences() {
-        let mut stripper = AnsiStripper::default();
-        assert_eq!(stripper.strip("\x1b[32mhello\x1b[0m"), "hello");
-        assert_eq!(stripper.strip("\x1b]0;title\x07world"), "world");
-        let a = stripper.strip("left\x1b[1;");
-        let b = stripper.strip("31mright");
-        assert_eq!(format!("{a}{b}"), "leftright");
-    }
-
-    #[test]
-    fn terminal_buffer_bounds_scrollback_and_labels_stderr() {
-        let mut buf = TerminalBuffer::default();
-        buf.push(OutputStream::Stdout, "line-1\nline-2\n");
-        buf.push(OutputStream::Stderr, "warn\n");
-        assert_eq!(buf.visible_lines(), ["line-1", "line-2", "[stderr] warn"]);
-
-        for i in 0..(MAX_LINES + 50) {
-            buf.push(OutputStream::Stdout, &format!("row-{i}\n"));
-        }
-        assert_eq!(buf.lines.len(), MAX_LINES);
-        assert_eq!(buf.lines.back().map(String::as_str), Some("row-2049"));
-    }
+    use super::parse_command_args;
 
     #[test]
     fn command_parser_requires_non_empty_command() {

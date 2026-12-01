@@ -1,6 +1,7 @@
 mod browser;
 mod icon_assets;
 mod theme;
+mod ui;
 
 use gpui_kit::component::{ActiveTheme, Root, button::Button};
 use gpui_kit::prelude::*;
@@ -224,7 +225,7 @@ fn main() {
             let window_size = if smoke {
                 size(px(780.), px(520.))
             } else {
-                size(px(1120.), px(720.))
+                size(px(1280.), px(800.))
             };
             let bounds = Bounds::centered(None, window_size, cx);
             cx.open_window(

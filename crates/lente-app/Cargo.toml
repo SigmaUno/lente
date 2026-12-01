@@ -7,7 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-gpui-kit = "=0.6.6"
+alacritty_terminal = { version = "0.25", default-features = false }
+comrak = { version = "0.51", default-features = false }
+gpui-kit = "=0.9.1"
 lente-kube = { path = "../lente-kube" }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time"] }

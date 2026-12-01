@@ -1,10 +1,11 @@
 use std::{fmt::Write as _, net::SocketAddr};
 
 use gpui_kit::component::{
-    Disableable,
+    Disableable, IconName,
     alert::Alert,
-    button::Button,
+    button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    scroll::Scrollbar,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -43,7 +44,8 @@ enum GenerationState {
     Cancelled,
     Failed(OllamaError),
     Ready {
-        advice: Entity<TextareaState>,
+        markdown: String,
+        scroll: ScrollHandle,
         showing_advice: bool,
     },
 }
@@ -129,14 +131,23 @@ impl Review {
         let model_error = validate_model_name(model.trim())
             .err()
             .filter(|_| !model.trim().is_empty());
-        let (text, label, showing_advice) = match &generation.state {
+        let showing_advice = matches!(
+            &generation.state,
             GenerationState::Ready {
-                advice,
                 showing_advice: true,
-            } => (advice, "Model advice, read only", true),
-            _ => (&self.preview, "Exact submitted evidence, read only", false),
+                ..
+            }
+        );
+        let advice_copy = match &generation.state {
+            GenerationState::Ready {
+                markdown,
+                showing_advice: true,
+                ..
+            } => Some(markdown.clone()),
+            _ => None,
         };
         let running = generation.running();
+        let tokens = crate::ui::SurfaceTokens::from_app(cx);
         div()
             .flex_1()
             .min_h_0()
@@ -150,6 +161,8 @@ impl Review {
             )
             .child(
                 div()
+                    .text_xs()
+                    .text_color(tokens.muted)
                     .child(endpoint.as_ref().map_or_else(|error| error.to_string(), |endpoint| format!("Destination · {}", endpoint.chat_url())))
                     .child("Inference locality depends on the Ollama daemon’s settings. Use a daemon with cloud features disabled.")
                     .when_some(model_error.as_ref(), |view, error| view.child(error.to_string())),
@@ -174,6 +187,7 @@ impl Review {
                     ))
                     .when(matches!(&generation.state, GenerationState::Ready { .. }), |row| row.child(
                         Button::new("toggle-pod-explanation")
+                            .ghost()
                             .label(if showing_advice { "Show submitted evidence" } else { "Show explanation" })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let GenerationState::Ready { showing_advice, .. } = &mut this.evidence.generation.state {
@@ -182,16 +196,70 @@ impl Review {
                                 }
                             }))
                     ))
+                    .when_some(advice_copy, |row, markdown| row.child(
+                        Button::new("copy-pod-explanation")
+                            .ghost()
+                            .icon(IconName::Copy)
+                            .label("Copy advice")
+                            .on_click(move |_, window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(markdown.clone()));
+                                crate::ui::toast_success(
+                                    "Explanation copied",
+                                    "Copied AI diagnosis to clipboard.",
+                                    window,
+                                    cx,
+                                );
+                            })
+                    ))
             )
             .when_some(generation.status(), |view, status| view.child(status))
-            .child(if showing_advice {
-                "Model advice for review.".into()
-            } else {
-                format!("Evidence JSON · Up to {POD_EVIDENCE_CONDITION_LIMIT} conditions and {POD_EVIDENCE_EVENT_LIMIT} events. Review retained log excerpts before generating.")
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.muted)
+                    .child(if showing_advice {
+                        "Model advice for review · rendered as native Markdown.".to_owned()
+                    } else {
+                        format!("Evidence JSON · Up to {POD_EVIDENCE_CONDITION_LIMIT} conditions and {POD_EVIDENCE_EVENT_LIMIT} events. Review retained log excerpts before generating.")
+                    }),
+            )
+            .child(match &generation.state {
+                GenerationState::Ready {
+                    markdown,
+                    scroll,
+                    showing_advice: true,
+                } => div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .rounded_lg()
+                    .bg(tokens.pane)
+                    .border_1()
+                    .border_color(tokens.hairline)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("pod-explanation-markdown")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(scroll)
+                            .p_4()
+                            .child(crate::ui::markdown::render_markdown(markdown, cx)),
+                    )
+                    .child(Scrollbar::new(scroll))
+                    .into_any_element(),
+                _ => div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        Textarea::new(&self.preview)
+                            .h(relative(1.))
+                            .readonly(true)
+                            .font_family("monospace")
+                            .aria_label("Exact submitted evidence, read only"),
+                    )
+                    .into_any_element(),
             })
-            .child(div().flex_1().min_h_0().child(
-                Textarea::new(text).h(relative(1.)).readonly(true).font_family("monospace").aria_label(label)
-            ))
             .into_any_element()
     }
 }
@@ -273,7 +341,7 @@ impl PodPanel {
                     }
                 }
             };
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update_in(cx, |this, _, cx| {
                 let generation = &mut this.evidence.generation;
                 if !generation.accepts(revision) {
                     return;
@@ -281,9 +349,8 @@ impl PodPanel {
                 generation.request = None;
                 generation.state = match result.unwrap_or(Err(OllamaError::Transport)) {
                     Ok(advice) => GenerationState::Ready {
-                        advice: cx.new(|cx| {
-                            TextareaState::new(window, cx).default_value(advice_text(advice))
-                        }),
+                        markdown: advice_markdown(&advice),
+                        scroll: ScrollHandle::default(),
                         showing_advice: true,
                     },
                     Err(OllamaError::Cancelled) => GenerationState::Cancelled,
@@ -304,6 +371,30 @@ fn parse_endpoint(input: &str) -> Result<OllamaEndpoint, OllamaError> {
     OllamaEndpoint::new(address)
 }
 
+fn advice_markdown(advice: &PodAdvice) -> String {
+    let mut md = format!("## Diagnosis\n\n{}", advice.diagnosis.trim());
+    if !advice.follow_up_checks.is_empty() {
+        md.push_str("\n\n## Suggested checks\n\n");
+        for check in &advice.follow_up_checks {
+            let _ = writeln!(md, "- {check}");
+        }
+    }
+    md.push_str("\n\n## Evidence cited\n\n");
+    if advice.evidence_ids.is_empty() {
+        md.push_str("_None._");
+    } else {
+        let cited = advice
+            .evidence_ids
+            .iter()
+            .map(|id| format!("`{id}`"))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        md.push_str(&cited);
+    }
+    md
+}
+
+#[cfg(test)]
 fn advice_text(advice: PodAdvice) -> String {
     let mut text = advice.diagnosis;
     if !advice.follow_up_checks.is_empty() {

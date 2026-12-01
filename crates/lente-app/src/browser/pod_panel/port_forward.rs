@@ -346,13 +346,12 @@ impl PodPanel {
                     .flex_col()
                     .gap_2()
                     .when(self.port_forward.forwards.is_empty(), |list| {
-                        list.child(
-                            Alert::info(
-                                "no-port-forwards",
-                                "No active port forwards for this Pod. Forwards bind only to 127.0.0.1 and stop automatically when you close this Pod or switch contexts.",
-                            )
-                            .into_any_element(),
-                        )
+                        list.child(crate::ui::empty_state(
+                            IconName::Network,
+                            "No active localhost port forwards",
+                            "Enter a Pod port above to open a 127.0.0.1 tunnel. All forwards stop automatically when you close this Pod or switch contexts.",
+                            cx,
+                        ))
                     })
                     .children(self.port_forward.forwards.iter().map(|forward| {
                         let id = forward.id;
@@ -370,12 +369,7 @@ impl PodPanel {
                         } else {
                             "Listening".into()
                         };
-                        div()
-                            .p_3()
-                            .rounded_lg()
-                            .bg(theme.sidebar)
-                            .border_1()
-                            .border_color(theme.border)
+                        crate::ui::surface_card(cx)
                             .flex()
                             .flex_col()
                             .gap_2()
@@ -421,11 +415,17 @@ impl PodPanel {
                                                     .ghost()
                                                     .icon(IconName::Copy)
                                                     .label("Copy")
-                                                    .on_click(move |_, _, cx| {
+                                                    .on_click(move |_, window, cx| {
                                                         cx.write_to_clipboard(
                                                             ClipboardItem::new_string(
                                                                 copy_addr.clone(),
                                                             ),
+                                                        );
+                                                        crate::ui::toast_success(
+                                                            "Address copied",
+                                                            format!("Copied {copy_addr} to clipboard."),
+                                                            window,
+                                                            cx,
                                                         );
                                                     }),
                                             )

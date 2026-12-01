@@ -327,6 +327,8 @@ fn apply_palette(palette: Palette, cx: &mut App) {
         ThemeMode::Dark => (KitMode::Dark, &mut theme.dark_theme),
     };
     let config = Rc::make_mut(config);
+    config.font_size = Some(13.0);
+    config.mono_font_size = Some(12.5);
     config.radius = Some(palette.rounding);
     config.radius_lg = Some(palette.rounding.saturating_add(2).min(16));
 
@@ -335,19 +337,19 @@ fn apply_palette(palette: Palette, cx: &mut App) {
             palette.background,
             palette.foreground,
             if palette.mode == ThemeMode::Dark {
-                5
-            } else {
                 4
+            } else {
+                3
             },
         )
     } else {
         palette.surface
     };
-    let border = blend_rgb(palette.background, palette.muted, 34);
-    let row_border = blend_rgb(palette.background, palette.muted, 22);
-    let hover = blend_rgb(palette.background, palette.selection, 48);
-    let even_row = blend_rgb(palette.background, surface, 42);
-    let muted_bg = blend_rgb(palette.background, surface, 85);
+    let border = blend_rgb(palette.background, palette.muted, 26);
+    let row_border = blend_rgb(palette.background, palette.muted, 15);
+    let hover = blend_rgb(palette.background, palette.selection, 44);
+    let even_row = blend_rgb(palette.background, surface, 48);
+    let muted_bg = blend_rgb(palette.background, surface, 88);
     let primary_fg = contrast_foreground(palette.accent);
 
     let colors = &mut config.colors;

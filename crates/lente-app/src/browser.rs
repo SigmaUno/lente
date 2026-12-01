@@ -5,6 +5,7 @@ use gpui_kit::component::{
     alert::Alert,
     button::Button,
     input::{Input, InputEvent, InputState},
+    resizable::resize_handle,
     scroll::Scrollbar,
     searchable_list::SearchableVec,
     select::{SelectEvent, SelectState},
@@ -63,7 +64,7 @@ mod service_panel;
 mod support_diagnostics;
 mod table_sort;
 pub(crate) use command_palette::init_keybindings;
-use command_palette::{BROWSER_CONTEXT, DialogLayer, OpenCommandPalette};
+use command_palette::{BROWSER_CONTEXT, OpenCommandPalette};
 use config_update::ConfigUpdate;
 use credential_approval::CredentialApproval;
 use csv_export::CsvExport;
@@ -198,9 +199,35 @@ impl ContextWorkspaces {
     }
 }
 
+const DEFAULT_SIDEBAR_WIDTH: Pixels = px(220.);
+const MIN_SIDEBAR_WIDTH: Pixels = px(172.);
+const MAX_SIDEBAR_WIDTH: Pixels = px(320.);
+const DEFAULT_INSPECTOR_WIDTH: Pixels = px(560.);
+const MIN_INSPECTOR_WIDTH: Pixels = px(340.);
+
+#[derive(Clone)]
+struct SidebarResizeDrag;
+
+impl Render for SidebarResizeDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+#[derive(Clone)]
+struct InspectorResizeDrag;
+
+impl Render for InspectorResizeDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
 pub(crate) struct Browser {
     focus: FocusHandle,
     locale: Locale,
+    sidebar_width: Pixels,
+    inspector_width: Pixels,
     contexts: Entity<SelectState<SearchableVec<String>>>,
     namespace_input: Entity<InputState>,
     search_input: Entity<InputState>,
@@ -297,6 +324,8 @@ impl Browser {
         let mut this = Self {
             focus,
             locale: Locale::load(),
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            inspector_width: DEFAULT_INSPECTOR_WIDTH,
             contexts,
             namespace_input,
             search_input,
@@ -1732,7 +1761,21 @@ impl Render for Browser {
                     .into_any_element()
             })
             .when_some(details, |view, (name, panel, close_label)| {
-                view.child(
+                let tokens = crate::ui::SurfaceTokens::from_app(cx);
+                let max_inspector = (window.viewport_size().width - self.sidebar_width - px(260.))
+                    .max(MIN_INSPECTOR_WIDTH);
+                let inspector_w = self
+                    .inspector_width
+                    .clamp(MIN_INSPECTOR_WIDTH, max_inspector);
+                view.when(side_by_side, |split| {
+                    split.child(
+                        resize_handle("inspector-resize-handle", Axis::Horizontal)
+                            .on_drag(InspectorResizeDrag, |drag, _, _, cx| {
+                                cx.new(|_| drag.clone())
+                            }),
+                    )
+                })
+                .child(
                     div()
                         .min_w_0()
                         .min_h_0()
@@ -1740,10 +1783,15 @@ impl Render for Browser {
                         .flex_col()
                         .gap_2()
                         .when(side_by_side, |panel| {
-                            panel.w(relative(0.55)).flex_shrink_0().border_l_1().pl_3()
+                            panel.w(inspector_w).flex_shrink_0().pl_3()
                         })
-                        .when(!side_by_side, |panel| panel.flex_1().border_t_1().pt_2())
-                        .border_color(theme.border)
+                        .when(!side_by_side, |panel| {
+                            panel
+                                .flex_1()
+                                .border_t_1()
+                                .border_color(tokens.hairline)
+                                .pt_2()
+                        })
                         .child(
                             div()
                                 .flex()
@@ -1754,9 +1802,9 @@ impl Render for Browser {
                                 .px_3()
                                 .py_2()
                                 .rounded_lg()
-                                .bg(theme.sidebar)
+                                .bg(tokens.pane)
                                 .border_1()
-                                .border_color(theme.sidebar_border)
+                                .border_color(tokens.hairline)
                                 .child(
                                     div()
                                         .flex_1()
@@ -1764,27 +1812,35 @@ impl Render for Browser {
                                         .child(
                                             div()
                                                 .text_xs()
-                                                .text_color(theme.muted_foreground)
+                                                .font_semibold()
+                                                .text_color(tokens.muted)
                                                 .child(if closing_node.is_some() {
-                                                    "Node maintenance"
+                                                    "NODE MAINTENANCE"
                                                 } else if closing_requests.is_some() {
-                                                    "Node requests"
+                                                    "NODE REQUESTS"
                                                 } else if closing_pod {
-                                                    "Pod"
+                                                    "POD"
                                                 } else if closing_service {
-                                                    "Service"
+                                                    "SERVICE"
                                                 } else if closing_workload {
-                                                    "Workload"
+                                                    "WORKLOAD"
                                                 } else {
-                                                    "Deployment"
+                                                    "DEPLOYMENT"
                                                 }),
                                         )
-                                        .child(div().truncate().font_semibold().child(name))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_family("monospace")
+                                                .font_semibold()
+                                                .text_color(tokens.text)
+                                                .child(name),
+                                        )
                                         .when(selected_pod_missing, |title| {
                                             title.child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(theme.warning)
+                                                    .text_color(tokens.warning)
                                                     .child("Missing from latest pod snapshot"),
                                             )
                                         }),
@@ -1991,7 +2047,16 @@ impl Render for Browser {
                                 "Refresh"
                             })
                             .disabled(no_context || scope_locked || self.node_actions.applying())
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let label = this.kind.label();
+                                this.refresh(cx);
+                                crate::ui::toast_info(
+                                    format!("Refreshing {label}"),
+                                    "Requested a fresh snapshot from the active context.",
+                                    window,
+                                    cx,
+                                );
+                            })),
                     ),
             )
             .when(
@@ -2009,17 +2074,38 @@ impl Render for Browser {
             })
             .child(results);
 
+        let tokens = crate::ui::SurfaceTokens::from_app(cx);
         div()
             .key_context(BROWSER_CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 this.open_command_palette(window, cx);
             }))
+            .on_drag_move::<SidebarResizeDrag>(cx.listener(
+                |this, event: &DragMoveEvent<SidebarResizeDrag>, _, cx| {
+                    this.sidebar_width = event
+                        .event
+                        .position
+                        .x
+                        .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+                    cx.notify();
+                },
+            ))
+            .on_drag_move::<InspectorResizeDrag>(cx.listener(
+                |this, event: &DragMoveEvent<InspectorResizeDrag>, window, cx| {
+                    let viewport_w = window.viewport_size().width;
+                    let max_w =
+                        (viewport_w - this.sidebar_width - px(260.)).max(MIN_INSPECTOR_WIDTH);
+                    this.inspector_width =
+                        (viewport_w - event.event.position.x).clamp(MIN_INSPECTOR_WIDTH, max_w);
+                    cx.notify();
+                },
+            ))
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme.tokens.background)
-            .text_color(theme.foreground)
+            .bg(tokens.canvas)
+            .text_color(tokens.text)
             .text_sm()
             .child(
                 div()
@@ -2027,6 +2113,10 @@ impl Render for Browser {
                     .flex_1()
                     .min_h_0()
                     .child(self.navigation(no_context, scope_locked, window, cx))
+                    .child(
+                        resize_handle("sidebar-resize-handle", Axis::Horizontal)
+                            .on_drag(SidebarResizeDrag, |drag, _, _, cx| cx.new(|_| drag.clone())),
+                    )
                     .child(workspace),
             )
             .child(
@@ -2034,14 +2124,26 @@ impl Render for Browser {
                     .px_3()
                     .py_1()
                     .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
                     .border_t_1()
-                    .border_color(theme.sidebar_border)
-                    .bg(theme.sidebar)
-                    .text_color(theme.muted_foreground)
+                    .border_color(tokens.hairline)
+                    .bg(tokens.sidebar)
+                    .text_color(tokens.muted)
                     .text_xs()
-                    .child(self.config_source(cx)),
+                    .child(div().min_w_0().truncate().child(self.config_source(cx)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_shrink_0()
+                            .child(crate::ui::keycap("Ctrl+Shift+P", cx))
+                            .child("Commands"),
+                    ),
             )
-            .child(DialogLayer)
     }
 }
 

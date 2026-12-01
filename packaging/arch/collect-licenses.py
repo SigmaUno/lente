@@ -42,7 +42,7 @@ KUBE_REV = "1ee3fa83430941e75615c21474f5ab1a244202cd"
 LYON_PATH_REV = "56219c95c658d4f39de7b190d98e57d5773ba241"
 LYON_GEOM_REV = "db98d26a1a90076a7a894262dcb51117eef643c8"
 HARFRUST_REV = "efdae3142ab76a2f1524d72cff9e3dfdc5afd7ca"
-GPUI_KIT_REV = "9765ae2c9a5eccfa13891248a445991e6f6a09d8"
+GPUI_KIT_REV = "39ab849a93b5f15507b969164d49891db8d5b470"
 UPSTREAM_PROJECTS = {
     "accesskit": ("AccessKit/accesskit", "MIT OR Apache-2.0", ("AUTHORS", "LICENSE-APACHE", "LICENSE-MIT")),
     "kube-rs": ("kube-rs/kube", "Apache-2.0", ("LICENSE",)),
@@ -88,12 +88,10 @@ UPSTREAM_CRATES = {
         "ac13277d6599cf98f73f0c5f78ecd783edd7e59ef21e9192e918437ca620fe02"),
     ("harfrust", "0.5.2"): ("harfrust", HARFRUST_REV, "harfrust",
         "bde128bf5c43ce76c58f1a5602f5684b0e68a5fd80d2db769c8a6f57887a3974"),
-    ("gpui-kit", "0.6.6"): ("gpui-kit", GPUI_KIT_REV, "crates/kit",
-        "5da0858bb76d851382c74716048b3acefe09f61b7ed2c78f69d4b25221e4abc9"),
-    ("gpui-kit-assets", "0.6.6"): ("gpui-kit", GPUI_KIT_REV, "crates/assets",
-        "0c2c33534fafa122e363e5eb409700fb888d3ecca155b3d22f1fba47773a0d27"),
-    ("gpui-component", "0.6.6"): ("gpui-kit", GPUI_KIT_REV, "crates/component",
-        "8b5140cfc7820c025a48a97648e73b8d856fec40f32fa3af8290ca27bf089a28"),
+    ("gpui-kit", "0.9.1"): ("gpui-kit", GPUI_KIT_REV, "crates/kit",
+        "961c60722c485c4061da0a1b6ddb4e8458654816ddfedfa196a0f35575d273bb"),
+    ("gpui-kit-assets", "0.9.1"): ("gpui-kit", GPUI_KIT_REV, "crates/assets",
+        "81ef0a9124b53a793077e040b90f7bc80198e82992ad3af651061afb6a4dc6d7"),
     ("gpu-descriptor", "0.3.2"): ("gpu-descriptor", "bb28b4e55b742e0ea3e7a0968e7ee6287ba0e06a", "gpu-descriptor",
         "43f3e446023248f7d6afb05a1d946aa6397bf1100f838efee65bc3242e845049"),
     ("gpu-descriptor-types", "0.2.0"): ("gpu-descriptor", "9f2fb9546591322e7b77ee1e79385e01effd85e4", "types",
@@ -106,8 +104,8 @@ UPSTREAM_CRATES = {
         "526a494b30d21f725075aa0c15efc3032ed9e17aba1fd7186efdb9c0bd70a86d"),
     ("xim-parser", "0.2.2"): ("xim", "7300de35a111de2df1a694bf70454532a8419685", "xim-parser",
         "c4c6201c8e43d56159e85a9391ee4987fb63e86596e018af54dbbf8a3a3b80ad"),
-    ("taffy", "0.13.0"): ("taffy", "45a56299d366ddb383e593a1f0372158d00e8530", "",
-        "6667885273cac487dad455074aa4251f963ea348c73f083566babd691126b9da"),
+    ("taffy", "0.15.1"): ("taffy", "0064bd54cbe38bf1d8bcd6ec6ab0704d45fb048a", "",
+        "25c5112cdcd103b40b44a622edb12335991d5b110056be2f8a6d5680f66a3455"),
     ("svg_fmt", "0.4.5"): ("svg-fmt", "93f414cd572b5c2781df93dbdc068ed13443d05a", "svg_fmt",
         "1ec9c98196c4e873d78f2e07c0803679266835efb6ecd223f0bc67a4ae39ed29"),
     ("pathfinder_simd", "0.5.7"): ("pathfinder", "c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0", "simd",

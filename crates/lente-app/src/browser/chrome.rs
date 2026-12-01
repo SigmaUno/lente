@@ -1,5 +1,5 @@
 use gpui_kit::component::{
-    ActiveTheme, Disableable, IconName, Selectable, StyledExt,
+    Disableable, IconName, Selectable, StyledExt,
     button::{Button, ButtonVariants},
     input::Input,
     select::Select,
@@ -8,10 +8,11 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::{Browser, ResourceKind, command_palette::palette_button};
+use crate::ui::{SurfaceTokens, meta_chip, section_eyebrow};
 
 const SECTIONS: &[(&str, &[(ResourceKind, IconName)])] = &[
     (
-        "Cluster",
+        "CLUSTER",
         &[
             (ResourceKind::Overview, IconName::LayoutDashboard),
             (ResourceKind::Nodes, IconName::HardDrive),
@@ -21,16 +22,16 @@ const SECTIONS: &[(&str, &[(ResourceKind, IconName)])] = &[
         ],
     ),
     (
-        "Workloads",
+        "WORKLOADS",
         &[
             (ResourceKind::Applications, IconName::Frame),
             (ResourceKind::Pods, IconName::Cpu),
             (ResourceKind::Deployments, IconName::GalleryVerticalEnd),
         ],
     ),
-    ("Network", &[(ResourceKind::Services, IconName::Network)]),
+    ("NETWORK", &[(ResourceKind::Services, IconName::Network)]),
     (
-        "Configuration",
+        "CONFIGURATION",
         &[
             (ResourceKind::Secrets, IconName::EyeOff),
             (ResourceKind::Helm, IconName::Inbox),
@@ -47,68 +48,86 @@ impl Browser {
         window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let theme = cx.theme();
-        let accent = theme.primary;
+        let tokens = SurfaceTokens::from_app(cx);
+        let accent = tokens.accent;
+        let width = if window.viewport_size().width < px(850.) {
+            self.sidebar_width.min(px(176.))
+        } else {
+            self.sidebar_width
+        };
         div()
             .id("navigation-sidebar")
             .role(Role::Region)
             .aria_label("Cluster navigation")
-            .w(if window.viewport_size().width < px(850.) {
-                px(164.)
-            } else {
-                px(208.)
-            })
+            .w(width)
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .border_r_1()
-            .border_color(theme.sidebar_border)
-            .bg(theme.sidebar)
+            .bg(tokens.sidebar)
             .child(
                 div()
                     .flex_shrink_0()
-                    .p_3()
+                    .px_3()
+                    .py_3()
                     .border_b_1()
-                    .border_color(theme.sidebar_border)
+                    .border_color(tokens.hairline)
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2p5()
-                            .mb_3()
+                            .justify_between()
+                            .gap_2()
                             .child(
                                 div()
-                                    .size_7()
-                                    .rounded_lg()
-                                    .bg(accent.opacity(0.16))
-                                    .border_1()
-                                    .border_color(accent.opacity(0.32))
-                                    .text_color(accent)
                                     .flex()
                                     .items_center()
-                                    .justify_center()
-                                    .child(IconName::Network),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
+                                    .gap_2()
                                     .min_w_0()
                                     .child(
                                         div()
-                                            .text_base()
-                                            .font_semibold()
-                                            .line_height(px(18.))
-                                            .child("Lente"),
+                                            .size_6()
+                                            .rounded_md()
+                                            .bg(accent.opacity(0.16))
+                                            .border_1()
+                                            .border_color(accent.opacity(0.32))
+                                            .text_color(accent)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(IconName::Network),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .truncate()
-                                            .child("Kubernetes workbench"),
+                                            .flex()
+                                            .flex_col()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .line_height(px(16.))
+                                                    .text_color(tokens.text)
+                                                    .child("Lente"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(tokens.muted)
+                                                    .truncate()
+                                                    .child("Kubernetes studio"),
+                                            ),
                                     ),
-                            ),
+                            )
+                            .child(div().size_2().flex_shrink_0().rounded_full().bg(
+                                if no_context {
+                                    tokens.muted.opacity(0.5)
+                                } else {
+                                    tokens.success
+                                },
+                            )),
                     )
                     .child(
                         Select::new(&self.contexts)
@@ -124,7 +143,8 @@ impl Browser {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p_2()
+                    .px_2()
+                    .py_2p5()
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -133,31 +153,24 @@ impl Browser {
                             .flex_shrink_0()
                             .flex()
                             .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .px_2()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(theme.muted_foreground)
-                                    .child(*section),
-                            )
+                            .gap_0p5()
+                            .child(div().pb_1().child(section_eyebrow(*section, cx)))
                             .children(entries.iter().cloned().map(|(kind, icon)| {
                                 let active = self.kind == kind;
                                 Button::new(("resource-navigation", kind as usize))
                                     .ghost()
                                     .w_full()
-                                    .h_8()
+                                    .h_7()
                                     .rounded_md()
                                     .selected(active)
                                     .disabled(no_context || scope_locked)
                                     .accessibility_label(kind.label())
                                     .when(active, |button| {
                                         button
-                                            .bg(accent.opacity(0.15))
+                                            .bg(tokens.pane_elevated)
                                             .border_1()
-                                            .border_color(accent.opacity(0.28))
-                                            .text_color(theme.foreground)
+                                            .border_color(tokens.hairline_strong)
+                                            .text_color(tokens.text)
                                     })
                                     .child(
                                         div()
@@ -165,7 +178,7 @@ impl Browser {
                                             .flex()
                                             .items_center()
                                             .gap_2()
-                                            .child(div().w(px(3.)).h_4().rounded_full().bg(
+                                            .child(div().w(px(2.5)).h_3p5().rounded_full().bg(
                                                 if active { accent } else { transparent_black() },
                                             ))
                                             .child(
@@ -174,14 +187,18 @@ impl Browser {
                                                     .text_color(if active {
                                                         accent
                                                     } else {
-                                                        theme.muted_foreground
+                                                        tokens.muted
                                                     })
                                                     .child(icon),
                                             )
                                             .child(
                                                 div()
                                                     .truncate()
-                                                    .when(active, |label| label.font_medium())
+                                                    .text_xs()
+                                                    .when(active, |label| label.font_semibold())
+                                                    .when(!active, |label| {
+                                                        label.text_color(tokens.text.opacity(0.88))
+                                                    })
                                                     .child(kind.label()),
                                             ),
                                     )
@@ -195,19 +212,12 @@ impl Browser {
                             div()
                                 .flex_shrink_0()
                                 .border_t_1()
-                                .border_color(theme.sidebar_border)
-                                .pt_2()
+                                .border_color(tokens.hairline)
+                                .pt_2p5()
                                 .flex()
                                 .flex_col()
                                 .gap_2()
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(theme.muted_foreground)
-                                        .child("Pinned contexts"),
-                                )
+                                .child(section_eyebrow("PINNED CONTEXTS", cx))
                                 .child(self.context_hotbar(&loaded.hotbar, cx))
                                 .child(self.hotbar_preference_controls(cx)),
                         )
@@ -221,25 +231,31 @@ impl Browser {
         scope_locked: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let theme = cx.theme();
+        let tokens = SurfaceTokens::from_app(cx);
         let dot_color = if no_context {
-            theme.muted_foreground
+            tokens.muted
         } else {
-            theme.success
+            tokens.success
         };
+        let active_namespace = self
+            .effective_namespace
+            .as_deref()
+            .filter(|ns| !ns.is_empty());
+
         div()
             .flex_shrink_0()
             .flex()
             .flex_wrap()
-            .items_end()
+            .items_center()
+            .justify_between()
             .gap_3()
             .pb_3()
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(tokens.hairline)
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(160.))
+                    .min_w(px(180.))
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -249,58 +265,61 @@ impl Browser {
                             .items_center()
                             .gap_1p5()
                             .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .text_color(tokens.muted)
                             .child(
                                 div()
-                                    .size_1p5()
+                                    .size(px(6.))
                                     .flex_shrink_0()
                                     .rounded_full()
                                     .bg(dot_color),
                             )
                             .child(
-                                div().truncate().child(
+                                div().truncate().font_family("monospace").child(
                                     self.context
                                         .clone()
                                         .unwrap_or_else(|| "No active context".into()),
                                 ),
-                            ),
+                            )
+                            .when_some(active_namespace, |row, ns| {
+                                row.child(div().text_color(tokens.muted.opacity(0.5)).child("/"))
+                                    .child(meta_chip(ns.to_owned(), cx))
+                            }),
                     )
-                    .child(div().text_xl().font_semibold().child(self.kind.label())),
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_semibold()
+                            .text_color(tokens.text)
+                            .child(self.kind.label()),
+                    ),
             )
             .child(
                 div()
                     .flex()
-                    .items_end()
+                    .flex_wrap()
+                    .items_center()
                     .gap_2()
                     .child(
-                        div()
-                            .w(px(164.))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .mb_1()
-                                    .child("Namespace override"),
-                            )
-                            .child(
-                                Input::new(&self.namespace_input)
-                                    .aria_label("Namespace override")
-                                    .disabled(no_context || scope_locked),
-                            ),
+                        div().w(px(164.)).child(
+                            Input::new(&self.namespace_input)
+                                .aria_label("Namespace override")
+                                .disabled(no_context || scope_locked),
+                        ),
                     )
                     .child(
                         Button::new("apply-namespace")
-                            .label("Apply")
+                            .ghost()
+                            .label("Apply ns")
                             .disabled(no_context || scope_locked)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.apply_namespace(window, cx);
                             })),
-                    ),
-            )
-            .child(
-                palette_button(self.locale).on_click(cx.listener(|this, _, window, cx| {
-                    this.open_command_palette(window, cx);
-                })),
+                    )
+                    .child(palette_button(self.locale).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.open_command_palette(window, cx);
+                        },
+                    ))),
             )
     }
 }

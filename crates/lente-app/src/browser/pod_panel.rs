@@ -3,7 +3,7 @@ use std::{collections::VecDeque, future::Future, time::Duration};
 use gpui_kit::component::{
     ActiveTheme, Disableable, IconName, IndexPath, Selectable, StyledExt,
     alert::Alert,
-    button::Button,
+    button::{Button, ButtonVariants},
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     popover::Popover,
@@ -64,7 +64,8 @@ enum Details {
         evidence: Box<PodEvidence>,
         events: Option<Entity<TextareaState>>,
         events_error: Option<String>,
-        yaml: Entity<TextareaState>,
+        yaml_raw: String,
+        yaml_scroll: ScrollHandle,
     },
 }
 
@@ -415,7 +416,8 @@ impl PodPanel {
             evidence: Box::new(details.evidence),
             events,
             events_error: details.events_error,
-            yaml: cx.new(|cx| TextareaState::new(window, cx).default_value(details.yaml)),
+            yaml_raw: details.yaml,
+            yaml_scroll: ScrollHandle::default(),
         };
         if self.tab == LOGS_TAB {
             self.start_logs(cx);
@@ -1044,8 +1046,8 @@ impl PodPanel {
 }
 
 impl Render for PodPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (status, evidence, events, events_error, yaml) = match &self.details {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (status, evidence, events, events_error, yaml_raw, yaml_scroll) = match &self.details {
             Details::Loading => return loading("Loading pod details…"),
             Details::Failed(error) => {
                 return Alert::error("pod-details-error", error.clone())
@@ -1057,9 +1059,17 @@ impl Render for PodPanel {
                 evidence,
                 events,
                 events_error,
-                yaml,
+                yaml_raw,
+                yaml_scroll,
                 ..
-            } => (status, evidence, events, events_error, yaml),
+            } => (
+                status,
+                evidence,
+                events,
+                events_error,
+                yaml_raw,
+                yaml_scroll,
+            ),
         };
         let content = match self.tab {
             LOGS_TAB => self.log_view(cx).into_any_element(),
@@ -1067,14 +1077,59 @@ impl Render for PodPanel {
             PROMETHEUS_TAB => self.prometheus_view(cx),
             VOLUMES_TAB => self.volume_usage_view(cx),
             TRIVY_TAB => self.trivy.render(cx),
-            SESSIONS_TAB => self.session_view(cx),
+            SESSIONS_TAB => self.session_view(window, cx),
             PORT_FORWARD_TAB => self.port_forward_view(cx),
-            1 => Textarea::new(yaml)
-                .h(relative(1.))
-                .readonly(true)
-                .font_family("monospace")
-                .aria_label("Pod YAML, read only")
-                .into_any_element(),
+            1 => {
+                let copy_yaml = yaml_raw.clone();
+                let line_count = yaml_raw.lines().count();
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(crate::ui::meta_chip(
+                                format!("YAML · {line_count} lines · read-only"),
+                                cx,
+                            ))
+                            .child(
+                                Button::new("copy-pod-yaml")
+                                    .ghost()
+                                    .icon(IconName::Copy)
+                                    .label("Copy YAML")
+                                    .on_click(move |_, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_yaml.clone(),
+                                        ));
+                                        crate::ui::toast_success(
+                                            "YAML copied",
+                                            "Copied Pod manifest to clipboard.",
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .relative()
+                            .child(crate::ui::yaml::render_yaml_viewer(
+                                "pod-yaml-viewer",
+                                yaml_raw,
+                                yaml_scroll,
+                                cx,
+                            ))
+                            .child(Scrollbar::new(yaml_scroll)),
+                    )
+                    .into_any_element()
+            }
             _ if self.evidence.is_open() => self.evidence_view(cx),
             _ => div()
                 .id("pod-summary")

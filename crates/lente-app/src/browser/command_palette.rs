@@ -1,5 +1,5 @@
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Root, WindowExt,
+    ActiveTheme, Disableable, WindowExt,
     button::Button,
     command::{Command, CommandItem, CommandState},
     kbd::Kbd,
@@ -219,19 +219,6 @@ impl Browser {
                 )
         });
         focus.update(cx, |state, cx| state.focus(window, cx));
-    }
-}
-
-#[derive(IntoElement)]
-pub(super) struct DialogLayer;
-
-impl RenderOnce for DialogLayer {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .children(Root::render_dialog_layer(window, cx))
     }
 }
 

@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use gpui_kit::component::{
-    ActiveTheme, StyledExt,
+    ActiveTheme, IconName, StyledExt,
     alert::Alert,
-    input::{Textarea, TextareaState},
+    button::{Button, ButtonVariants},
     scroll::Scrollbar,
     tab::TabBar,
 };
@@ -38,7 +38,8 @@ enum DetailState {
     Failed(String),
     Ready {
         summary: Box<ServiceSummary>,
-        yaml: Entity<TextareaState>,
+        yaml_raw: String,
+        yaml_scroll: ScrollHandle,
         endpoints: EndpointView,
     },
 }
@@ -179,8 +180,8 @@ impl ServicePanel {
                             .set_service(&this.selection, &summary, window, cx);
                         DetailState::Ready {
                             summary: Box::new(summary),
-                            yaml: cx
-                                .new(|cx| TextareaState::new(window, cx).default_value(manifest)),
+                            yaml_raw: manifest,
+                            yaml_scroll: ScrollHandle::default(),
                             endpoints,
                         }
                     }
@@ -312,12 +313,61 @@ impl Render for ServicePanel {
             DetailState::Ready { summary, .. } if self.tab == OPENCOST_TAB => {
                 self.opencost.render(&self.selection, summary, cx)
             }
-            DetailState::Ready { yaml, .. } => Textarea::new(yaml)
-                .h(relative(1.))
-                .readonly(true)
-                .font_family("monospace")
-                .aria_label("Service YAML, read only")
-                .into_any_element(),
+            DetailState::Ready {
+                yaml_raw,
+                yaml_scroll,
+                ..
+            } => {
+                let copy_yaml = yaml_raw.clone();
+                let line_count = yaml_raw.lines().count();
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(crate::ui::meta_chip(
+                                format!("YAML · {line_count} lines · read-only"),
+                                cx,
+                            ))
+                            .child(
+                                Button::new("copy-service-yaml")
+                                    .ghost()
+                                    .icon(IconName::Copy)
+                                    .label("Copy YAML")
+                                    .on_click(move |_, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_yaml.clone(),
+                                        ));
+                                        crate::ui::toast_success(
+                                            "YAML copied",
+                                            "Copied Service manifest to clipboard.",
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .relative()
+                            .child(crate::ui::yaml::render_yaml_viewer(
+                                "service-yaml-viewer",
+                                yaml_raw,
+                                yaml_scroll,
+                                cx,
+                            ))
+                            .child(Scrollbar::new(yaml_scroll)),
+                    )
+                    .into_any_element()
+            }
         };
         div()
             .flex_1()
