@@ -299,20 +299,77 @@ impl Browser {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
+                    .when(!self.custom_namespace_open, |bar| {
+                        bar.child(
+                            div().w(px(196.)).child(
+                                Select::new(&self.namespace_picker)
+                                    .w_full()
+                                    .placeholder("Choose namespace")
+                                    .accessibility_label("Kubernetes namespace")
+                                    .disabled(no_context || scope_locked),
+                            ),
+                        )
+                    })
+                    .when(self.custom_namespace_open, |bar| {
+                        bar.child(
+                            div().w(px(164.)).child(
+                                Input::new(&self.namespace_input)
+                                    .aria_label("Custom namespace override")
+                                    .disabled(no_context || scope_locked),
+                            ),
+                        )
+                        .child(
+                            Button::new("apply-namespace")
+                                .ghost()
+                                .label("Apply")
+                                .disabled(no_context || scope_locked)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_namespace(window, cx);
+                                })),
+                        )
+                    })
+                    .when(self.namespace_override.is_some(), |bar| {
+                        bar.child(
+                            Button::new("reset-namespace")
+                                .ghost()
+                                .icon(IconName::Close)
+                                .tooltip("Reset to context default namespace")
+                                .accessibility_label("Reset to context default namespace")
+                                .disabled(no_context || scope_locked)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.set_namespace(None, window, cx);
+                                })),
+                        )
+                    })
                     .child(
-                        div().w(px(164.)).child(
-                            Input::new(&self.namespace_input)
-                                .aria_label("Namespace override")
-                                .disabled(no_context || scope_locked),
-                        ),
-                    )
-                    .child(
-                        Button::new("apply-namespace")
+                        Button::new("toggle-custom-namespace")
                             .ghost()
-                            .label("Apply ns")
+                            .icon(if self.custom_namespace_open {
+                                IconName::Folder
+                            } else {
+                                IconName::Settings2
+                            })
+                            .tooltip(if self.custom_namespace_open {
+                                "Pick from available namespaces"
+                            } else {
+                                "Enter custom namespace name"
+                            })
+                            .accessibility_label(if self.custom_namespace_open {
+                                "Pick from available namespaces"
+                            } else {
+                                "Enter custom namespace name"
+                            })
                             .disabled(no_context || scope_locked)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.apply_namespace(window, cx);
+                                this.custom_namespace_open = !this.custom_namespace_open;
+                                if this.custom_namespace_open {
+                                    this.namespace_input
+                                        .update(cx, |input, cx| input.focus(window, cx));
+                                } else {
+                                    this.namespace_picker
+                                        .update(cx, |picker, cx| picker.focus(window, cx));
+                                }
+                                cx.notify();
                             })),
                     )
                     .child(palette_button(self.locale).on_click(cx.listener(

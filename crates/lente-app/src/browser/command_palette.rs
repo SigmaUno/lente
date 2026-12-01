@@ -138,9 +138,12 @@ impl BrowserCommand {
             Self::FocusContext => browser
                 .contexts
                 .update(cx, |picker, cx| picker.focus(window, cx)),
-            Self::FocusNamespace => browser
+            Self::FocusNamespace if browser.custom_namespace_open => browser
                 .namespace_input
                 .update(cx, |input, cx| input.focus(window, cx)),
+            Self::FocusNamespace => browser
+                .namespace_picker
+                .update(cx, |picker, cx| picker.focus(window, cx)),
             Self::FocusSearch if browser.kind == ResourceKind::Generic => {
                 if let Some(generic) = &browser.generic {
                     generic.update(cx, |generic, cx| generic.focus_chooser(window, cx));

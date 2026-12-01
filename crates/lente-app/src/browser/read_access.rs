@@ -42,7 +42,7 @@ use lente_kube::{
     },
     pvc_usage::{BoundPvc, PodPvcSelection, PvcUsage, pod_pvc_usage, verify_bound_pvc},
     resource_metrics::{ResourceMetric, list_node_metrics, list_pod_metrics},
-    resources::{ResourceListError, ServiceSummary, list_services},
+    resources::{ResourceListError, ServiceSummary, list_namespaces, list_services},
     service_details::{ServiceDetails, describe_service},
     session::KubeSession,
     trivy_report::{TrivyReportSummary, describe_trivy_report},
@@ -163,6 +163,27 @@ impl ReadAccess {
             }
         }
         .map_err(|error| error.to_string())
+    }
+
+    pub(super) async fn list_namespace_names(self) -> Result<Vec<String>, String> {
+        let items = match self {
+            Self::Approved(session) => session.list_namespaces().await,
+            Self::Static {
+                kubeconfig,
+                context,
+                namespace,
+            } => {
+                let config = kubeconfig
+                    .select(Some(&context), Some(&namespace))
+                    .map_err(|error| error.to_string())?;
+                list_namespaces(config).await
+            }
+        }
+        .map_err(|error| error.to_string())?;
+        let mut names: Vec<String> = items.into_iter().map(|item| item.name).collect();
+        names.sort();
+        names.dedup();
+        Ok(names)
     }
 
     pub(super) async fn list_services_in_namespace(

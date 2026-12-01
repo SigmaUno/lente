@@ -229,6 +229,13 @@ pub(crate) struct Browser {
     sidebar_width: Pixels,
     inspector_width: Pixels,
     contexts: Entity<SelectState<SearchableVec<String>>>,
+    namespace_picker: Entity<SelectState<SearchableVec<String>>>,
+    available_namespaces: Vec<String>,
+    namespace_list_context: Option<String>,
+    namespace_list_revision: u64,
+    namespace_list_task: Option<Task<()>>,
+    namespace_picker_dirty: bool,
+    custom_namespace_open: bool,
     namespace_input: Entity<InputState>,
     search_input: Entity<InputState>,
     kubeconfig: Option<LoadedKubeconfig>,
@@ -269,6 +276,7 @@ pub(crate) struct Browser {
     runtime: Runtime,
     _theme_refresh: Task<()>,
     _context_selection: Subscription,
+    _namespace_picker_selection: Subscription,
     _namespace_subscription: Subscription,
     _search_subscription: Subscription,
 }
@@ -311,8 +319,10 @@ impl Browser {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let (contexts, context_selection) = Self::context_picker(Vec::new(), None, window, cx);
+        let (namespace_picker, namespace_picker_selection) =
+            Self::namespace_picker(Vec::new(), None, window, cx);
         let namespace_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Use context default"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Custom namespace"));
         let (search_input, search_subscription) =
             Self::new_search_input(SharedString::default(), window, cx);
         let namespace_subscription =
@@ -327,6 +337,13 @@ impl Browser {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             inspector_width: DEFAULT_INSPECTOR_WIDTH,
             contexts,
+            namespace_picker,
+            available_namespaces: Vec::new(),
+            namespace_list_context: None,
+            namespace_list_revision: 0,
+            namespace_list_task: None,
+            namespace_picker_dirty: false,
+            custom_namespace_open: false,
             namespace_input,
             search_input,
             kubeconfig: None,
@@ -371,6 +388,7 @@ impl Browser {
                 .expect("start Kubernetes runtime"),
             _theme_refresh: crate::theme::watch(window, cx),
             _context_selection: context_selection,
+            _namespace_picker_selection: namespace_picker_selection,
             _namespace_subscription: namespace_subscription,
             _search_subscription: search_subscription,
         };
@@ -403,6 +421,108 @@ impl Browser {
             },
         );
         (picker, selection)
+    }
+
+    fn namespace_picker(
+        names: Vec<String>,
+        current: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<SelectState<SearchableVec<String>>>, Subscription) {
+        let picker = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::from(names),
+                current.map(IndexPath::new),
+                window,
+                cx,
+            )
+            .searchable(true)
+        });
+        let selection = cx.subscribe_in(
+            &picker,
+            window,
+            |this, source, SelectEvent::Confirm(chosen), window, cx| {
+                if this.namespace_picker.entity_id() == source.entity_id()
+                    && let Some(name) = chosen.as_deref()
+                    && namespace_override(name) == Ok(Some(name))
+                    && this.effective_namespace.as_deref() != Some(name)
+                {
+                    this.set_namespace(Some(name), window, cx);
+                }
+            },
+        );
+        (picker, selection)
+    }
+
+    fn reset_context_namespaces(&mut self) {
+        self.namespace_list_revision = self.namespace_list_revision.wrapping_add(1);
+        self.namespace_list_task = None;
+        self.available_namespaces.clear();
+        self.namespace_list_context = self.context.clone();
+        self.namespace_picker_dirty = true;
+    }
+
+    fn set_effective_namespace(&mut self, namespace: String, cx: &mut Context<Self>) {
+        if self.effective_namespace.as_deref() != Some(namespace.as_str()) {
+            self.effective_namespace = Some(namespace);
+            self.namespace_picker_dirty = true;
+        }
+        self.ensure_available_namespaces(cx);
+    }
+
+    fn ensure_available_namespaces(&mut self, cx: &mut Context<Self>) {
+        let Some(context) = self.context.clone() else {
+            return;
+        };
+        if self.namespace_list_context.as_deref() != Some(context.as_str()) {
+            self.reset_context_namespaces();
+        }
+        if !self.available_namespaces.is_empty() || self.namespace_list_task.is_some() {
+            return;
+        }
+        let Some(access) = self.read_access() else {
+            return;
+        };
+        self.namespace_list_revision = self.namespace_list_revision.wrapping_add(1);
+        let revision = self.namespace_list_revision;
+        let response = run_on_tokio(self.runtime.handle(), access.list_namespace_names());
+        self.namespace_list_task = Some(cx.spawn(async move |this, cx| {
+            let result = response.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.namespace_list_revision != revision {
+                    return;
+                }
+                this.namespace_list_task = None;
+                if let Ok(Ok(names)) = result
+                    && !names.is_empty()
+                {
+                    this.available_namespaces = names;
+                    this.namespace_picker_dirty = true;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn sync_namespace_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.namespace_picker_dirty = false;
+        let options = build_namespace_options(
+            &self.available_namespaces,
+            self.namespace_override.as_deref(),
+            self.effective_namespace.as_deref(),
+        );
+        let active = self
+            .namespace_override
+            .clone()
+            .or_else(|| self.effective_namespace.clone());
+        self.namespace_picker.update(cx, |picker, cx| {
+            picker.set_items(SearchableVec::from(options), window, cx);
+            if let Some(active) = active {
+                picker.set_selected_value(&active, window, cx);
+            } else {
+                picker.set_selected_index(None, window, cx);
+            }
+        });
     }
 
     fn new_search_input(
@@ -466,10 +586,15 @@ impl Browser {
             choice.kind = kind;
         }
         self.clear_scope_data();
+        if self.namespace_list_context != self.context {
+            self.reset_context_namespaces();
+        }
         self.metrics_kind = MetricsKind::default();
         self.namespace_override = choice.namespace_override;
         self.effective_namespace
             .clone_from(&self.namespace_override);
+        self.namespace_picker_dirty = true;
+        self.custom_namespace_open = false;
         self.invalid_namespace = false;
         self.namespace_input.update(cx, |input, cx| {
             input.set_value(
@@ -708,8 +833,11 @@ impl Browser {
             self.namespace_override = namespace.map(str::to_owned);
             self.effective_namespace
                 .clone_from(&self.namespace_override);
+            self.namespace_picker_dirty = true;
+            self.custom_namespace_open = false;
             self.load_resources(false, cx);
         } else {
+            self.custom_namespace_open = false;
             self.refresh(cx);
         }
     }
@@ -813,7 +941,7 @@ impl Browser {
         });
         if let Some(session) = session.cloned() {
             let namespace = session.scope().namespace.to_owned();
-            self.effective_namespace = Some(namespace.clone());
+            self.set_effective_namespace(namespace.clone(), cx);
             if kind == ResourceKind::Pods {
                 self.watch_pods(
                     move |updates| async move { session.watch_pods(updates).await },
@@ -909,7 +1037,7 @@ impl Browser {
             if kind == ResourceKind::Pods {
                 let _ = this.update(cx, |this, cx| {
                     if this.resource_revision == resource_revision {
-                        this.effective_namespace = Some(namespace);
+                        this.set_effective_namespace(namespace, cx);
                         this.watch_pods(move |updates| watch_pods_from_config(config, updates), cx);
                     }
                 });
@@ -918,7 +1046,7 @@ impl Browser {
             if is_cached_watch_kind(kind) {
                 let _ = this.update(cx, |this, cx| {
                     if this.resource_revision == resource_revision {
-                        this.effective_namespace = Some(namespace.clone());
+                        this.set_effective_namespace(namespace.clone(), cx);
                         this.start_cached_watch(
                             kind,
                             context,
@@ -938,7 +1066,7 @@ impl Browser {
                     {
                         return;
                     }
-                    this.effective_namespace = Some(namespace);
+                    this.set_effective_namespace(namespace, cx);
                     if let Some(access) = this.read_access() {
                         this.fetch_metrics(access, cx);
                     } else {
@@ -952,7 +1080,7 @@ impl Browser {
             if kind == ResourceKind::Events {
                 let _ = this.update(cx, |this, cx| {
                     if this.resource_revision == resource_revision {
-                        this.effective_namespace = Some(namespace);
+                        this.set_effective_namespace(namespace, cx);
                         let watch_config = config.clone();
                         this.fetch_events(
                             event_scope,
@@ -989,7 +1117,7 @@ impl Browser {
                     if this.resource_revision != resource_revision {
                         return false;
                     }
-                    this.effective_namespace = Some(namespace);
+                    this.set_effective_namespace(namespace, cx);
                     cx.notify();
                     true
                 }),
@@ -1191,7 +1319,17 @@ impl Browser {
     ) {
         self.resource_watch_status = Some(state.status.clone());
         if let Some(items) = state.items {
-            self.view = map_items(&items);
+            let next_view = map_items(&items);
+            if let BrowserView::Ready(Resources::Namespaces(namespaces)) = &next_view {
+                let mut names: Vec<String> = namespaces.iter().map(|ns| ns.name.clone()).collect();
+                names.sort();
+                names.dedup();
+                if names != self.available_namespaces {
+                    self.available_namespaces = names;
+                    self.namespace_picker_dirty = true;
+                }
+            }
+            self.view = next_view;
         } else if let ResourceWatchStatus::Failed(error) = state.status {
             self.view = BrowserView::WatchError(error);
         }
@@ -1492,6 +1630,9 @@ impl Browser {
 
 impl Render for Browser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.namespace_picker_dirty {
+            self.sync_namespace_picker(window, cx);
+        }
         if matches!(self.view, BrowserView::Generic)
             && self.generic.is_none()
             && let (Some(access), Some(namespace)) =
@@ -2183,6 +2324,22 @@ fn current_search_change(active: EntityId, source: EntityId, event: &InputEvent)
     active == source && matches!(event, InputEvent::Change)
 }
 
+fn build_namespace_options(
+    available: &[String],
+    active_override: Option<&str>,
+    effective: Option<&str>,
+) -> Vec<String> {
+    let mut names: Vec<String> = available.to_vec();
+    for extra in [active_override, effective].into_iter().flatten() {
+        if !extra.is_empty() && !names.iter().any(|existing| existing == extra) {
+            names.push(extra.to_owned());
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
 fn namespace_override(value: &str) -> Result<Option<&str>, ()> {
     let value = value.trim();
     let valid_edge = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
@@ -2273,8 +2430,8 @@ fn loading(label: &'static str) -> AnyElement {
 mod tests {
     use super::{
         ConfigLoadError, ContextWorkspaces, EventScope, KubeconfigInputError, LoadedKubeconfig,
-        ResourceKind, Resources, WorkspaceChoice, current_search_change, namespace_override,
-        run_on_tokio,
+        ResourceKind, Resources, WorkspaceChoice, build_namespace_options, current_search_change,
+        namespace_override, run_on_tokio,
     };
     use std::fs;
     use tokio::{runtime::Handle, sync::oneshot};
@@ -2495,6 +2652,23 @@ users:
             assert_eq!(namespace_override(invalid), Err(()));
         }
         assert_eq!(namespace_override(&"a".repeat(64)), Err(()));
+    }
+
+    #[test]
+    fn namespace_picker_options_sort_dedup_and_keep_active_when_list_empty() {
+        let available = vec![
+            "kube-system".to_owned(),
+            "default".to_owned(),
+            "default".to_owned(),
+        ];
+        assert_eq!(
+            build_namespace_options(&available, Some("staging"), Some("default")),
+            ["default", "kube-system", "staging"]
+        );
+        assert_eq!(
+            build_namespace_options(&[], None, Some("team-a")),
+            ["team-a"]
+        );
     }
 
     #[tokio::test]
