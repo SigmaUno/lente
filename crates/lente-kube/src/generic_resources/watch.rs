@@ -1,10 +1,15 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
+use k8s_openapi::serde::Deserialize;
 use kube::{
     Client, Config,
     api::{Request, WatchParams},
     discovery::verbs,
 };
+use serde_json::Value;
 use thiserror::Error;
 use tokio::{sync::watch, time::Instant};
 
@@ -17,12 +22,14 @@ use crate::{
 
 use super::{
     GenericObjectSummary, GenericResourceError, ListSnapshot, MAX_METADATA_BYTES, MAX_TOTAL_ITEMS,
-    ObjectIdentity, collection, list_snapshot, summarize,
+    ObjectDisplayMeta, ObjectIdentity, collection, extract_display_meta, list_snapshot,
+    object_display_key, summarize,
 };
 
 #[derive(Debug, Clone, Default)]
 pub struct ObjectWatchState {
     pub objects: Option<Arc<[GenericObjectSummary]>>,
+    pub display: Arc<HashMap<String, ObjectDisplayMeta>>,
     pub status: ObjectWatchStatus,
 }
 
@@ -136,6 +143,7 @@ pub(crate) async fn watch_with_client(
 #[derive(Default)]
 struct Cache {
     objects: BTreeMap<String, GenericObjectSummary>,
+    display: HashMap<String, ObjectDisplayMeta>,
     version: Option<String>,
     metadata_bytes: usize,
 }
@@ -152,6 +160,7 @@ impl Cache {
                 .into_iter()
                 .map(|object| (object.name.clone(), object))
                 .collect(),
+            display: snapshot.display,
             version: Some(version),
             metadata_bytes: snapshot.metadata_bytes,
         })
@@ -159,16 +168,22 @@ impl Cache {
 
     fn publish(&self, updates: &watch::Sender<ObjectWatchState>) {
         let objects = self.objects.values().cloned().collect();
-        updates.send_modify(|state| state.objects = Some(objects));
+        let display = Arc::new(self.display.clone());
+        updates.send_modify(|state| {
+            state.objects = Some(objects);
+            state.display = display;
+        });
     }
 
     fn apply(
         &mut self,
         change: Change,
         object: GenericObjectSummary,
+        meta: ObjectDisplayMeta,
     ) -> Result<bool, ObjectWatchError> {
         let old = self.objects.get(&object.name);
         let same_identity = old == Some(&object);
+        let display_key = object_display_key(object.namespace.as_deref(), &object.name);
         match change {
             Change::Deleted => {
                 if !same_identity {
@@ -176,16 +191,26 @@ impl Cache {
                 }
                 self.metadata_bytes -= object.metadata_bytes();
                 self.objects.remove(&object.name);
+                self.display.remove(&display_key);
             }
             Change::Modified => {
                 return if same_identity {
-                    Ok(false)
+                    if self.display.get(&display_key) != Some(&meta) {
+                        self.display.insert(display_key, meta);
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
                 } else {
                     Err(ObjectWatchError::Expired)
                 };
             }
             Change::Added => {
                 if same_identity {
+                    if self.display.get(&display_key) != Some(&meta) {
+                        self.display.insert(display_key, meta);
+                        return Ok(true);
+                    }
                     return Ok(false);
                 }
                 let metadata_bytes = self.metadata_bytes
@@ -198,6 +223,7 @@ impl Cache {
                 }
                 self.metadata_bytes = metadata_bytes;
                 self.objects.insert(object.name.clone(), object);
+                self.display.insert(display_key, meta);
             }
         }
         Ok(true)
@@ -274,9 +300,9 @@ async fn watch_once(
     rename_all = "UPPERCASE"
 )]
 enum Event {
-    Added(ObjectIdentity),
-    Modified(ObjectIdentity),
-    Deleted(ObjectIdentity),
+    Added(Value),
+    Modified(Value),
+    Deleted(Value),
     Bookmark(ObjectIdentity),
     Error(Status),
 }
@@ -303,10 +329,10 @@ fn apply_event(
     updates: &watch::Sender<ObjectWatchState>,
 ) -> Result<(), ObjectWatchError> {
     let event = serde_json::from_slice(line).map_err(|_| ObjectWatchError::InvalidResponse)?;
-    let (change, mut item) = match event {
-        Event::Added(item) => (Change::Added, item),
-        Event::Modified(item) => (Change::Modified, item),
-        Event::Deleted(item) => (Change::Deleted, item),
+    let (change, raw) = match event {
+        Event::Added(raw) => (Change::Added, raw),
+        Event::Modified(raw) => (Change::Modified, raw),
+        Event::Deleted(raw) => (Change::Deleted, raw),
         Event::Bookmark(item) => {
             if item.api_version.as_deref() != Some(resource.api.api_version.as_str())
                 || item.kind.as_deref() != Some(resource.api.kind.as_str())
@@ -332,13 +358,16 @@ fn apply_event(
             );
         }
     };
+    let mut item =
+        ObjectIdentity::deserialize(&raw).map_err(|_| ObjectWatchError::InvalidResponse)?;
     let version = checked_version(item.metadata.resource_version.take())?;
     let object = summarize(item, &resource.api, namespace, false)
         .map_err(|_| ObjectWatchError::InvalidResponse)?;
     if object.uid.is_none() {
         return Err(ObjectWatchError::InvalidResponse);
     }
-    let changed = cache.apply(change, object)?;
+    let meta = extract_display_meta(&resource.api, &raw);
+    let changed = cache.apply(change, object, meta)?;
     cache.version = Some(version);
     if changed {
         cache.publish(updates);

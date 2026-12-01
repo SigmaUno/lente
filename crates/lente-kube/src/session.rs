@@ -285,6 +285,19 @@ impl KubeSession {
         generic_resources::list(&self.client, resource).await
     }
 
+    pub async fn list_objects_with_display(
+        &self,
+        resource: &DiscoveredResource,
+    ) -> Result<
+        (
+            Vec<GenericObjectSummary>,
+            std::collections::HashMap<String, generic_resources::ObjectDisplayMeta>,
+        ),
+        GenericResourceError,
+    > {
+        generic_resources::list_with_display(&self.client, resource).await
+    }
+
     pub async fn watch_objects(
         &self,
         resource: &DiscoveredResource,

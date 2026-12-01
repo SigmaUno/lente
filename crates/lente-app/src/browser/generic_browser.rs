@@ -19,7 +19,10 @@ use lente_kube::{
     dra::DraSummary,
     flux::FluxSummary,
     gateway_api::GatewayApiSummary,
-    generic_resources::{GenericObjectSummary, ObjectWatchError, ObjectWatchState, is_browsable},
+    generic_resources::{
+        GenericObjectSummary, ObjectWatchError, ObjectWatchState, column_specs, is_browsable,
+        object_display_key,
+    },
     trivy_report::TrivyReportSummary,
     workload_summary::WorkloadSummary,
 };
@@ -255,11 +258,13 @@ impl GenericBrowser {
                     });
                     (count, stale)
                 });
-                if matches!(this.catalog, Load::Ready(_))
-                    && let Some(target) = this.pinned
-                {
-                    let matched = find_pinned_resource(&this.catalog_resources, target);
-                    this.select_resource(matched, cx);
+                if matches!(this.catalog, Load::Ready(_)) {
+                    if let Some(target) = this.pinned {
+                        let matched = find_pinned_resource(&this.catalog_resources, target);
+                        this.select_resource(matched, cx);
+                    } else if let Some(preselected) = this.resource.take() {
+                        this.select_resource(Some(preselected), cx);
+                    }
                 }
                 cx.notify();
             });
@@ -294,6 +299,17 @@ impl GenericBrowser {
                 }
             }
         } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_discovered(&mut self, resource: DiscoveredResource, cx: &mut Context<Self>) {
+        self.pinned = None;
+        self.search_query = SharedString::default();
+        if matches!(self.catalog, Load::Ready(_)) {
+            self.select_resource(Some(resource), cx);
+        } else {
+            self.resource = Some(resource);
             cx.notify();
         }
     }
@@ -507,7 +523,7 @@ impl GenericBrowser {
                         if this.objects.revision != revision {
                             return false;
                         }
-                        let keep_polling = this.objects.complete(revision, result);
+                        let keep_polling = this.objects.complete_with_display(revision, result);
                         cx.notify();
                         keep_polling
                     })
@@ -628,7 +644,15 @@ impl GenericBrowser {
         };
         let can_get = resource.read_verbs.contains(&verbs::GET);
         let namespaced = resource.scope == Scope::Namespaced;
-        let namespace_column = [("Namespace", px(190.))];
+        let extra_specs = column_specs(&resource.api);
+        let mut columns: Vec<(&str, Pixels)> = Vec::with_capacity(extra_specs.len() + 1);
+        if namespaced {
+            columns.push(("Namespace", px(164.)));
+        }
+        for (title, width) in extra_specs {
+            columns.push((*title, px(*width)));
+        }
+        let tokens = crate::ui::SurfaceTokens::from_app(cx);
         let revision = self.objects.revision;
         let selected = self
             .cronjob_return
@@ -666,12 +690,58 @@ impl GenericBrowser {
             } else {
                 name_cell(object.name.clone())
             };
-            TableRow::new().child(name).when(namespaced, |row| {
-                row.child(cell(
-                    namespace_column[0].1,
-                    object.namespace.clone().unwrap_or_default(),
-                ))
-            })
+            let display_key = object_display_key(object.namespace.as_deref(), &object.name);
+            let meta = self.objects.display.get(&display_key);
+            let mut row = TableRow::new().child(name);
+            if namespaced {
+                row = row.child(cell(
+                    px(164.),
+                    div()
+                        .truncate()
+                        .text_color(tokens.accent)
+                        .child(object.namespace.clone().unwrap_or_default()),
+                ));
+            }
+            for (idx, (title, width)) in extra_specs.iter().enumerate() {
+                let text = meta
+                    .and_then(|m| m.cells.get(idx))
+                    .cloned()
+                    .unwrap_or_else(|| "—".to_owned());
+                let styled = match *title {
+                    "Status" | "Accepted" | "Programmed" => {
+                        let color = match text.as_str() {
+                            "Running" | "Active" | "Bound" | "Complete" | "True" | "Available" => {
+                                tokens.success
+                            }
+                            "Pending" | "Released" | "Unknown" => tokens.warning,
+                            "Failed" | "False" | "Lost" | "Terminating" => cx.theme().danger,
+                            _ => tokens.muted,
+                        };
+                        div().truncate().font_medium().text_color(color).child(text)
+                    }
+                    "Rules" => div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(tokens.accent)
+                        .child(text),
+                    "LoadBalancers" | "Endpoints" | "Ports" | "Schedule" | "Age" => div()
+                        .truncate()
+                        .font_family("monospace")
+                        .text_xs()
+                        .text_color(if *title == "Age" {
+                            tokens.muted
+                        } else {
+                            tokens.text.opacity(0.9)
+                        })
+                        .child(text),
+                    _ => div()
+                        .truncate()
+                        .text_color(tokens.text.opacity(0.88))
+                        .child(text),
+                };
+                row = row.child(cell(px(*width), styled));
+            }
+            row
         });
         table(
             "Discovered resource objects",
@@ -681,7 +751,7 @@ impl GenericBrowser {
                 "No matching objects."
             },
             filtered.is_empty(),
-            if namespaced { &namespace_column } else { &[] },
+            &columns,
             rows,
         )
     }

@@ -17,8 +17,8 @@ use lente_kube::{
     flux::{FluxSummary, describe_flux},
     gateway_api::{GatewayApiSummary, describe_gateway_api},
     generic_resources::{
-        GenericObjectSummary, GenericResourceError, ObjectWatchError, ObjectWatchState,
-        get_object_yaml, list_objects, watch_objects,
+        GenericObjectSummary, GenericResourceError, ObjectDisplayMeta, ObjectWatchError,
+        ObjectWatchState, get_object_yaml, list_objects_with_display, watch_objects,
     },
     kubeconfig::TrustedKubeconfig,
     node_cordon::NodeCordoner,
@@ -464,9 +464,15 @@ impl ReadAccess {
     pub(super) async fn list_objects(
         self,
         resource: &DiscoveredResource,
-    ) -> Result<Vec<GenericObjectSummary>, ListFailure> {
+    ) -> Result<
+        (
+            Vec<GenericObjectSummary>,
+            std::collections::HashMap<String, ObjectDisplayMeta>,
+        ),
+        ListFailure,
+    > {
         match self {
-            Self::Approved(session) => session.list_objects(resource).await,
+            Self::Approved(session) => session.list_objects_with_display(resource).await,
             Self::Static {
                 kubeconfig,
                 context,
@@ -478,7 +484,7 @@ impl ReadAccess {
                         message: error.to_string(),
                         retryable: false,
                     })?;
-                list_objects(config, resource).await
+                list_objects_with_display(config, resource).await
             }
         }
         .map_err(ListFailure::from)

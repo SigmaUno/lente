@@ -30,6 +30,7 @@ pub(super) enum ResourceKind {
     DaemonSets,
     ReplicaSets,
     StatefulSets,
+    ReplicationControllers,
     Jobs,
     CronJobs,
     ConfigMaps,
@@ -62,6 +63,7 @@ pub(super) enum ResourceKind {
     Roles,
     ClusterRoleBindings,
     RoleBindings,
+    CustomResourceDefinitions,
     Applications,
     Namespaces,
     Nodes,
@@ -72,13 +74,14 @@ pub(super) enum ResourceKind {
 }
 
 impl ResourceKind {
-    pub(super) const ALL: [Self; 45] = [
+    pub(super) const ALL: [Self; 47] = [
         Self::Overview,
         Self::Pods,
         Self::Deployments,
         Self::DaemonSets,
         Self::ReplicaSets,
         Self::StatefulSets,
+        Self::ReplicationControllers,
         Self::Jobs,
         Self::CronJobs,
         Self::ConfigMaps,
@@ -111,6 +114,7 @@ impl ResourceKind {
         Self::Roles,
         Self::ClusterRoleBindings,
         Self::RoleBindings,
+        Self::CustomResourceDefinitions,
         Self::Applications,
         Self::Namespaces,
         Self::Nodes,
@@ -139,6 +143,12 @@ impl ResourceKind {
                 kind: "StatefulSet",
                 plural: "statefulsets",
                 label: "StatefulSets",
+            },
+            Self::ReplicationControllers => PinnedResource {
+                group: "",
+                kind: "ReplicationController",
+                plural: "replicationcontrollers",
+                label: "Replication Controllers",
             },
             Self::Jobs => PinnedResource {
                 group: "batch",
@@ -319,6 +329,12 @@ impl ResourceKind {
                 kind: "RoleBinding",
                 plural: "rolebindings",
                 label: "Role Bindings",
+            },
+            Self::CustomResourceDefinitions => PinnedResource {
+                group: "apiextensions.k8s.io",
+                kind: "CustomResourceDefinition",
+                plural: "customresourcedefinitions",
+                label: "Definitions",
             },
             _ => return None,
         })
@@ -871,7 +887,7 @@ pub(super) fn name_cell(value: impl IntoElement) -> TableCell {
     TableCell::new().flex_1().min_w_0().child(value)
 }
 
-pub(super) fn cell(width: Pixels, value: String) -> TableCell {
+pub(super) fn cell(width: Pixels, value: impl IntoElement) -> TableCell {
     TableCell::new()
         .w(width)
         .flex_shrink_0()

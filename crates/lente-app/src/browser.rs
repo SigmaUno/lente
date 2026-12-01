@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     future::Future,
     path::PathBuf,
     sync::Arc,
@@ -244,6 +244,10 @@ pub(crate) struct Browser {
     sidebar_width: Pixels,
     inspector_width: Pixels,
     collapsed_sections: HashSet<&'static str>,
+    expanded_crd_groups: HashSet<String>,
+    discovered_crd_groups: Vec<(String, Vec<DiscoveredResource>)>,
+    crd_discovery_task: Option<Task<()>>,
+    active_crd: Option<DiscoveredResource>,
     open_tabs: Vec<WorkspaceTab>,
     dock: WorkbenchDock,
     contexts: Entity<SelectState<SearchableVec<String>>>,
@@ -355,6 +359,10 @@ impl Browser {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             inspector_width: DEFAULT_INSPECTOR_WIDTH,
             collapsed_sections: chrome::DEFAULT_COLLAPSED_GROUPS.iter().copied().collect(),
+            expanded_crd_groups: HashSet::new(),
+            discovered_crd_groups: Vec::new(),
+            crd_discovery_task: None,
+            active_crd: None,
             open_tabs: Vec::new(),
             dock: WorkbenchDock::default(),
             contexts,
@@ -479,6 +487,10 @@ impl Browser {
         self.namespace_list_revision = self.namespace_list_revision.wrapping_add(1);
         self.namespace_list_task = None;
         self.available_namespaces.clear();
+        self.discovered_crd_groups.clear();
+        self.expanded_crd_groups.clear();
+        self.crd_discovery_task = None;
+        self.active_crd = None;
         self.namespace_list_context = self.context.clone();
         self.namespace_picker_dirty = true;
     }
@@ -489,6 +501,57 @@ impl Browser {
             self.namespace_picker_dirty = true;
         }
         self.ensure_available_namespaces(cx);
+        self.ensure_discovered_crds(cx);
+    }
+
+    fn ensure_discovered_crds(&mut self, cx: &mut Context<Self>) {
+        if !self.discovered_crd_groups.is_empty() || self.crd_discovery_task.is_some() {
+            return;
+        }
+        let Some(access) = self.read_access() else {
+            return;
+        };
+        let revision = self.namespace_list_revision;
+        let response = run_on_tokio(self.runtime.handle(), access.discover());
+        self.crd_discovery_task = Some(cx.spawn(async move |this, cx| {
+            let result = response.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.namespace_list_revision != revision {
+                    return;
+                }
+                this.crd_discovery_task = None;
+                if let Ok(Ok(catalog)) = result {
+                    this.discovered_crd_groups = group_custom_resources(catalog.resources);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn open_discovered_crd(
+        &mut self,
+        resource: DiscoveredResource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mutation_scope_locked(cx) || self.context.is_none() {
+            return;
+        }
+        self.active_crd = Some(resource.clone());
+        let reuse_generic = self.kind.uses_generic_browser()
+            && matches!(self.view, BrowserView::Generic)
+            && self.generic.is_some();
+        self.set_kind(ResourceKind::Generic, window, cx);
+        self.ensure_active_tab();
+        if reuse_generic {
+            self.clear_pod(cx);
+            if let Some(generic) = self.generic.clone() {
+                generic.update(cx, |g, cx| g.set_discovered(resource, cx));
+            }
+            cx.notify();
+        } else {
+            self.load_resources(false, cx);
+        }
     }
 
     fn ensure_available_namespaces(&mut self, cx: &mut Context<Self>) {
@@ -937,6 +1000,7 @@ impl Browser {
 
     fn show_kind(&mut self, kind: ResourceKind, window: &mut Window, cx: &mut Context<Self>) {
         if !self.mutation_scope_locked(cx) && self.context.is_some() && self.kind != kind {
+            self.active_crd = None;
             let reuse_generic = self.kind.uses_generic_browser()
                 && kind.uses_generic_browser()
                 && matches!(self.view, BrowserView::Generic)
@@ -1736,8 +1800,16 @@ impl Render for Browser {
         {
             let runtime = self.runtime.handle().clone();
             let pinned = self.kind.pinned_resource();
-            let generic =
-                cx.new(|cx| GenericBrowser::new(access, namespace, pinned, runtime, window, cx));
+            let active_crd = self.active_crd.clone();
+            let generic = cx.new(|cx| {
+                let mut g = GenericBrowser::new(access, namespace, pinned, runtime, window, cx);
+                if pinned.is_none()
+                    && let Some(crd) = active_crd
+                {
+                    g.set_discovered(crd, cx);
+                }
+                g
+            });
             self.install_generic(generic, window, cx);
         }
         self.node_requests
@@ -2500,6 +2572,52 @@ fn scroll_table<T: 'static>(
 
 fn current_search_change(active: EntityId, source: EntityId, event: &InputEvent) -> bool {
     active == source && matches!(event, InputEvent::Change)
+}
+
+fn group_custom_resources(
+    resources: Vec<DiscoveredResource>,
+) -> Vec<(String, Vec<DiscoveredResource>)> {
+    const BUILTIN_GROUPS: &[&str] = &[
+        "",
+        "apps",
+        "autoscaling",
+        "batch",
+        "policy",
+        "networking.k8s.io",
+        "rbac.authorization.k8s.io",
+        "storage.k8s.io",
+        "discovery.k8s.io",
+        "admissionregistration.k8s.io",
+        "coordination.k8s.io",
+        "node.k8s.io",
+        "scheduling.k8s.io",
+        "certificates.k8s.io",
+        "flowcontrol.apiserver.k8s.io",
+        "apiextensions.k8s.io",
+        "apiregistration.k8s.io",
+        "authentication.k8s.io",
+        "authorization.k8s.io",
+        "events.k8s.io",
+        "metrics.k8s.io",
+        "resource.k8s.io",
+    ];
+    let mut grouped: BTreeMap<String, Vec<DiscoveredResource>> = BTreeMap::new();
+    for res in resources {
+        if !lente_kube::generic_resources::is_browsable(&res) {
+            continue;
+        }
+        if BUILTIN_GROUPS.contains(&res.api.group.as_str()) {
+            continue;
+        }
+        grouped.entry(res.api.group.clone()).or_default().push(res);
+    }
+    for items in grouped.values_mut() {
+        items.sort_unstable_by(|a, b| {
+            (&a.api.kind, &a.api.version).cmp(&(&b.api.kind, &b.api.version))
+        });
+        items.dedup_by(|a, b| a.api.kind == b.api.kind && a.api.plural == b.api.plural);
+    }
+    grouped.into_iter().collect()
 }
 
 fn build_namespace_options(

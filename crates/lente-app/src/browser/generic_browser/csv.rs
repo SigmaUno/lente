@@ -216,6 +216,7 @@ mod tests {
                         .into()
                     ),
                     status: ObjectWatchStatus::Stale(Arc::new(ObjectWatchError::Disconnected)),
+                    ..ObjectWatchState::default()
                 }
             )
         );

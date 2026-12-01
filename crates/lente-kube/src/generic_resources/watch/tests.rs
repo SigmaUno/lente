@@ -342,30 +342,31 @@ fn bounds_cache_growth_and_allows_replacement_at_the_object_limit() {
         namespace: None,
         uid: Some(uid.into()),
     };
+    let meta = || super::ObjectDisplayMeta::default();
     for index in 0..MAX_TOTAL_ITEMS {
         assert!(
             cache
-                .apply(Change::Added, row(format!("object-{index}"), "old"))
+                .apply(Change::Added, row(format!("object-{index}"), "old"), meta())
                 .unwrap()
         );
     }
     let bytes = cache.metadata_bytes;
     assert!(matches!(
-        cache.apply(Change::Added, row("overflow".into(), "new")),
+        cache.apply(Change::Added, row("overflow".into(), "new"), meta()),
         Err(ObjectWatchError::SnapshotTooLarge)
     ));
     assert!(
         cache
-            .apply(Change::Added, row("object-0".into(), "replacement"))
+            .apply(Change::Added, row("object-0".into(), "replacement"), meta())
             .unwrap()
     );
     assert!(
         !cache
-            .apply(Change::Deleted, row("object-0".into(), "old"))
+            .apply(Change::Deleted, row("object-0".into(), "old"), meta())
             .unwrap()
     );
     assert!(matches!(
-        cache.apply(Change::Modified, row("object-0".into(), "old")),
+        cache.apply(Change::Modified, row("object-0".into(), "old"), meta()),
         Err(ObjectWatchError::Expired)
     ));
     assert_eq!(
@@ -374,13 +375,17 @@ fn bounds_cache_growth_and_allows_replacement_at_the_object_limit() {
     );
     assert!(
         cache
-            .apply(Change::Deleted, row("object-0".into(), "replacement"))
+            .apply(
+                Change::Deleted,
+                row("object-0".into(), "replacement"),
+                meta(),
+            )
             .unwrap()
     );
 
     let too_large = row("too-large".into(), &"x".repeat(MAX_METADATA_BYTES));
     assert!(matches!(
-        cache.apply(Change::Added, too_large),
+        cache.apply(Change::Added, too_large, meta()),
         Err(ObjectWatchError::SnapshotTooLarge)
     ));
 }

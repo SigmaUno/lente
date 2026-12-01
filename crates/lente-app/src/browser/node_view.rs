@@ -237,11 +237,11 @@ impl NodeView {
                                 ),
                             )
                             .child(mono_cell(kubelet, kubelet_value.into()))
-                            .child(cell(os, os_value.into()))
+                            .child(cell(os, os_value.to_owned()))
                             .child(mono_cell(arch, arch_value.into()))
-                            .child(cell(region, region_value.into()))
-                            .child(cell(zone, zone_value.into()))
-                            .child(cell(pool, pool_value.into()))
+                            .child(cell(region, region_value.to_owned()))
+                            .child(cell(zone, zone_value.to_owned()))
+                            .child(cell(pool, pool_value.to_owned()))
                     }),
                     cx,
                 )

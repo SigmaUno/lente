@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use k8s_openapi::{
     apimachinery::pkg::apis::meta::v1::ListMeta,
@@ -20,8 +20,10 @@ use crate::{
     },
 };
 
+pub mod columns;
 mod watch;
 
+pub use columns::{ObjectDisplayMeta, column_specs, extract_display_meta, object_display_key};
 pub(crate) use watch::watch_with_client;
 pub use watch::{ObjectWatchError, ObjectWatchState, ObjectWatchStatus, watch_objects};
 
@@ -92,6 +94,19 @@ pub async fn list_objects(
     list(&client(config)?, resource).await
 }
 
+pub async fn list_objects_with_display(
+    config: Config,
+    resource: &DiscoveredResource,
+) -> Result<
+    (
+        Vec<GenericObjectSummary>,
+        HashMap<String, ObjectDisplayMeta>,
+    ),
+    GenericResourceError,
+> {
+    list_with_display(&client(config)?, resource).await
+}
+
 pub async fn get_object_yaml(
     config: Config,
     resource: &DiscoveredResource,
@@ -124,7 +139,7 @@ struct ObjectSnapshot {
     kind: String,
     #[serde(default)]
     metadata: ListMeta,
-    items: Vec<ObjectIdentity>,
+    items: Vec<Value>,
 }
 
 pub(crate) async fn list(
@@ -136,8 +151,24 @@ pub(crate) async fn list(
         .map(|snapshot| snapshot.objects)
 }
 
+pub(crate) async fn list_with_display(
+    client: &Client,
+    resource: &DiscoveredResource,
+) -> Result<
+    (
+        Vec<GenericObjectSummary>,
+        HashMap<String, ObjectDisplayMeta>,
+    ),
+    GenericResourceError,
+> {
+    list_snapshot(client, resource)
+        .await
+        .map(|snapshot| (snapshot.objects, snapshot.display))
+}
+
 struct ListSnapshot {
     objects: Vec<GenericObjectSummary>,
+    display: HashMap<String, ObjectDisplayMeta>,
     resource_version: Option<String>,
     metadata_bytes: usize,
 }
@@ -154,6 +185,7 @@ async fn list_snapshot(
     let mut resource_version = None;
     let mut seen_tokens = HashSet::new();
     let mut objects = Vec::new();
+    let mut display = HashMap::new();
     let mut metadata_bytes = 0;
 
     for _ in 0..MAX_PAGES {
@@ -205,12 +237,16 @@ async fn list_snapshot(
         }
 
         let typed_list = snapshot.kind == standard_kind;
-        for item in snapshot.items {
+        for raw_item in snapshot.items {
+            let item = ObjectIdentity::deserialize(&raw_item)
+                .map_err(|_| GenericResourceError::InvalidResponse)?;
             let object = summarize(item, api, namespace, typed_list)?;
             metadata_bytes += object.metadata_bytes();
             if metadata_bytes > MAX_METADATA_BYTES {
                 return Err(GenericResourceError::IncompleteList);
             }
+            let key = object_display_key(object.namespace.as_deref(), &object.name);
+            display.insert(key, extract_display_meta(api, &raw_item));
             objects.push(object);
         }
 
@@ -221,6 +257,7 @@ async fn list_snapshot(
             }
             return Ok(ListSnapshot {
                 objects,
+                display,
                 resource_version: resource_version.flatten(),
                 metadata_bytes,
             });

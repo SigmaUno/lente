@@ -1,7 +1,7 @@
-use std::{future::Future, sync::Arc};
+use std::{collections::HashMap, future::Future, sync::Arc};
 
 use lente_kube::generic_resources::{
-    GenericObjectSummary, ObjectWatchError, ObjectWatchState, ObjectWatchStatus,
+    GenericObjectSummary, ObjectDisplayMeta, ObjectWatchError, ObjectWatchState, ObjectWatchStatus,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -10,6 +10,7 @@ use crate::browser::read_access::ListFailure;
 #[derive(Default)]
 pub(super) struct ObjectSnapshot {
     pub(super) rows: Option<Arc<[GenericObjectSummary]>>,
+    pub(super) display: Arc<HashMap<String, ObjectDisplayMeta>>,
     pub(super) error: Option<String>,
     pub(super) refreshing: bool,
     pub(super) revision: u64,
@@ -74,6 +75,7 @@ impl ObjectSnapshot {
         }
         if update.objects.is_some() {
             self.rows = update.objects;
+            self.display = update.display;
         }
         self.refreshing = matches!(update.status, ObjectWatchStatus::Loading);
         self.watch = Some(update.status);
@@ -109,29 +111,46 @@ impl ObjectSnapshot {
         true
     }
 
-    pub(super) fn complete(
+    pub(super) fn complete_with_display(
         &mut self,
         revision: u64,
-        result: Result<Vec<GenericObjectSummary>, ListFailure>,
+        result: Result<
+            (
+                Vec<GenericObjectSummary>,
+                HashMap<String, ObjectDisplayMeta>,
+            ),
+            ListFailure,
+        >,
     ) -> bool {
         if revision != self.revision || self.watch.is_some() || !self.refreshing {
             return false;
         }
         self.refreshing = false;
         match result {
-            Ok(rows) => {
+            Ok((rows, display)) => {
                 self.rows = Some(rows.into());
+                self.display = Arc::new(display);
                 self.error = None;
                 true
             }
             Err(error) => {
                 if !error.retryable {
                     self.rows = None;
+                    self.display = Arc::new(HashMap::new());
                 }
                 self.error = Some(error.message);
                 error.retryable
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn complete(
+        &mut self,
+        revision: u64,
+        result: Result<Vec<GenericObjectSummary>, ListFailure>,
+    ) -> bool {
+        self.complete_with_display(revision, result.map(|rows| (rows, HashMap::new())))
     }
 }
 
@@ -227,6 +246,7 @@ mod tests {
         let live = ObjectWatchState {
             objects: Some(vec![selected.clone()].into()),
             status: ObjectWatchStatus::Live,
+            ..ObjectWatchState::default()
         };
         assert!(snapshot.receive_watch(revision, live.clone()));
         assert!(snapshot.contains(&selected));
@@ -236,6 +256,7 @@ mod tests {
             ObjectWatchState {
                 objects: None,
                 status: ObjectWatchStatus::Stale(Arc::new(ObjectWatchError::Disconnected)),
+                ..ObjectWatchState::default()
             }
         ));
         assert_eq!(snapshot.label(), "Resource watch · Stale");
@@ -247,6 +268,7 @@ mod tests {
             ObjectWatchState {
                 objects: Some(vec![replacement.clone()].into()),
                 status: ObjectWatchStatus::Live,
+                ..ObjectWatchState::default()
             }
         ));
         assert!(!snapshot.contains(&selected));

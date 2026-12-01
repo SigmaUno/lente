@@ -34,6 +34,7 @@ const CLUSTER_TREE: &[NavNode] = &[
             ResourceKind::DaemonSets,
             ResourceKind::ReplicaSets,
             ResourceKind::StatefulSets,
+            ResourceKind::ReplicationControllers,
             ResourceKind::Jobs,
             ResourceKind::CronJobs,
         ],
@@ -121,7 +122,6 @@ const CLUSTER_TREE: &[NavNode] = &[
         ],
     },
     NavNode::Item(ResourceKind::Metrics, IconName::ChartPie),
-    NavNode::Item(ResourceKind::Generic, IconName::Inspector),
 ];
 
 /// Sections that start collapsed so the cluster tree stays compact and scannable
@@ -131,6 +131,7 @@ pub(super) const DEFAULT_COLLAPSED_GROUPS: &[&str] = &[
     "Gateway API",
     "Device Resources",
     "Access Control",
+    "Custom Resources",
 ];
 
 impl Browser {
@@ -563,6 +564,277 @@ impl Browser {
                         }
                     }),
             )
+            .child(self.render_custom_resources_tree(no_context, scope_locked, cx))
+    }
+
+    fn render_custom_resources_tree(
+        &self,
+        no_context: bool,
+        scope_locked: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let tokens = SurfaceTokens::from_app(cx);
+        let accent = tokens.accent;
+        let contains_active = matches!(
+            self.kind,
+            ResourceKind::CustomResourceDefinitions | ResourceKind::Generic
+        ) || self.active_crd.is_some();
+        let collapsed = self.collapsed_sections.contains("Custom Resources") && !contains_active;
+        let definitions_active = self.kind == ResourceKind::CustomResourceDefinitions;
+        let all_api_active = self.kind == ResourceKind::Generic && self.active_crd.is_none();
+
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .child(
+                Button::new("nav-group-custom-resources")
+                    .ghost()
+                    .w_full()
+                    .h_7()
+                    .px_1()
+                    .rounded_md()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(if collapsed {
+                                    IconName::ChevronRight
+                                } else {
+                                    IconName::ChevronDown
+                                })
+                                .text_color(tokens.muted.opacity(0.75)),
+                            )
+                            .child(
+                                Icon::new(IconName::Inspector).text_color(if contains_active {
+                                    accent
+                                } else {
+                                    tokens.muted
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .when(contains_active, |t| {
+                                        t.font_semibold().text_color(tokens.text)
+                                    })
+                                    .when(!contains_active, |t| {
+                                        t.text_color(tokens.text.opacity(0.86))
+                                    })
+                                    .child("Custom Resources"),
+                            ),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.collapsed_sections.remove("Custom Resources") {
+                            this.collapsed_sections.insert("Custom Resources");
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(!collapsed, |group| {
+                group.child(
+                    div()
+                        .ml_3()
+                        .pl_2()
+                        .border_l_1()
+                        .border_color(tokens.hairline)
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            Button::new("nav-crd-definitions")
+                                .ghost()
+                                .w_full()
+                                .h_7()
+                                .px_2()
+                                .rounded_md()
+                                .selected(definitions_active)
+                                .disabled(no_context || scope_locked)
+                                .when(definitions_active, |btn| {
+                                    btn.bg(tokens.pane_elevated)
+                                        .border_1()
+                                        .border_color(tokens.hairline_strong)
+                                        .text_color(tokens.text)
+                                })
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(div().w(px(2.5)).h_3().rounded_full().bg(
+                                            if definitions_active {
+                                                accent
+                                            } else {
+                                                transparent_black()
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_xs()
+                                                .when(definitions_active, |l| l.font_semibold())
+                                                .when(!definitions_active, |l| {
+                                                    l.text_color(tokens.text.opacity(0.84))
+                                                })
+                                                .child("Definitions"),
+                                        ),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.show_kind(
+                                        ResourceKind::CustomResourceDefinitions,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .children(self.discovered_crd_groups.iter().enumerate().map(
+                            |(group_idx, (group_name, items))| {
+                                let expanded = self.expanded_crd_groups.contains(group_name)
+                                    || self
+                                        .active_crd
+                                        .as_ref()
+                                        .is_some_and(|c| c.api.group == *group_name);
+                                let toggle_group = group_name.clone();
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        Button::new(("nav-crd-group", group_idx))
+                                            .ghost()
+                                            .w_full()
+                                            .h_7()
+                                            .px_1()
+                                            .rounded_md()
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        Icon::new(if expanded {
+                                                            IconName::ChevronDown
+                                                        } else {
+                                                            IconName::ChevronRight
+                                                        })
+                                                        .text_color(tokens.muted.opacity(0.75)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_xs()
+                                                            .text_color(tokens.text.opacity(0.82))
+                                                            .child(group_name.clone()),
+                                                    ),
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if !this.expanded_crd_groups.remove(&toggle_group) {
+                                                    this.expanded_crd_groups
+                                                        .insert(toggle_group.clone());
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .when(expanded, |sub| {
+                                        sub.child(
+                                            div()
+                                                .ml_3()
+                                                .pl_2()
+                                                .border_l_1()
+                                                .border_color(tokens.hairline)
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .children(items.iter().enumerate().map(
+                                                    |(item_idx, res)| {
+                                                        let active =
+                                                            self.active_crd.as_ref() == Some(res);
+                                                        let target = res.clone();
+                                                        Button::new((
+                                                            "nav-crd-item",
+                                                            group_idx * 1024 + item_idx,
+                                                        ))
+                                                        .ghost()
+                                                        .w_full()
+                                                        .h_7()
+                                                        .px_2()
+                                                        .rounded_md()
+                                                        .selected(active)
+                                                        .disabled(no_context || scope_locked)
+                                                        .when(active, |btn| {
+                                                            btn.bg(tokens.pane_elevated)
+                                                                .border_1()
+                                                                .border_color(
+                                                                    tokens.hairline_strong,
+                                                                )
+                                                                .text_color(tokens.text)
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .truncate()
+                                                                .text_xs()
+                                                                .when(active, |l| l.font_semibold())
+                                                                .when(!active, |l| {
+                                                                    l.text_color(
+                                                                        tokens.text.opacity(0.84),
+                                                                    )
+                                                                })
+                                                                .child(res.api.kind.clone()),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.open_discovered_crd(
+                                                                    target.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                    },
+                                                )),
+                                        )
+                                    })
+                            },
+                        ))
+                        .child(
+                            Button::new("nav-all-api-resources")
+                                .ghost()
+                                .w_full()
+                                .h_7()
+                                .px_2()
+                                .rounded_md()
+                                .selected(all_api_active)
+                                .disabled(no_context || scope_locked)
+                                .when(all_api_active, |btn| {
+                                    btn.bg(tokens.pane_elevated)
+                                        .border_1()
+                                        .border_color(tokens.hairline_strong)
+                                        .text_color(tokens.text)
+                                })
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(tokens.muted)
+                                        .child("All API resources…"),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.show_kind(ResourceKind::Generic, window, cx);
+                                })),
+                        ),
+                )
+            })
     }
 
     /// Top Lens-style browser tab bar (`Ingresses - do-fra1-k8s-sigmauno ×`)
