@@ -27,15 +27,59 @@ const SECTIONS: &[(&str, &[(ResourceKind, IconName)])] = &[
             (ResourceKind::Applications, IconName::Frame),
             (ResourceKind::Pods, IconName::Cpu),
             (ResourceKind::Deployments, IconName::GalleryVerticalEnd),
+            (ResourceKind::DaemonSets, IconName::Square),
+            (ResourceKind::ReplicaSets, IconName::Copy),
+            (ResourceKind::StatefulSets, IconName::HardDrive),
+            (ResourceKind::Jobs, IconName::Play),
+            (ResourceKind::CronJobs, IconName::Calendar),
         ],
     ),
-    ("NETWORK", &[(ResourceKind::Services, IconName::Network)]),
     (
-        "CONFIGURATION",
+        "CONFIG",
         &[
+            (ResourceKind::ConfigMaps, IconName::FileText),
             (ResourceKind::Secrets, IconName::EyeOff),
+            (ResourceKind::ResourceQuotas, IconName::ChartPie),
+            (ResourceKind::LimitRanges, IconName::Settings2),
             (ResourceKind::Helm, IconName::Inbox),
             (ResourceKind::Generic, IconName::Inspector),
+        ],
+    ),
+    (
+        "NETWORK",
+        &[
+            (ResourceKind::Services, IconName::Network),
+            (ResourceKind::Endpoints, IconName::ArrowRight),
+            (ResourceKind::Ingresses, IconName::Globe),
+            (ResourceKind::IngressClasses, IconName::Map),
+            (ResourceKind::NetworkPolicies, IconName::Ban),
+        ],
+    ),
+    (
+        "GATEWAY API",
+        &[
+            (ResourceKind::GatewayClasses, IconName::Map),
+            (ResourceKind::Gateways, IconName::Globe),
+            (ResourceKind::HttpRoutes, IconName::ExternalLink),
+            (ResourceKind::GrpcRoutes, IconName::Network),
+        ],
+    ),
+    (
+        "STORAGE",
+        &[
+            (ResourceKind::PersistentVolumeClaims, IconName::FolderOpen),
+            (ResourceKind::PersistentVolumes, IconName::HardDrive),
+            (ResourceKind::StorageClasses, IconName::MemoryStick),
+        ],
+    ),
+    (
+        "ACCESS CONTROL",
+        &[
+            (ResourceKind::ServiceAccounts, IconName::CircleUser),
+            (ResourceKind::ClusterRoles, IconName::User),
+            (ResourceKind::Roles, IconName::User),
+            (ResourceKind::ClusterRoleBindings, IconName::Settings),
+            (ResourceKind::RoleBindings, IconName::Settings),
         ],
     ),
 ];
@@ -148,65 +192,119 @@ impl Browser {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .children(SECTIONS.iter().map(|(section, entries)| {
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(div().pb_1().child(section_eyebrow(*section, cx)))
-                            .children(entries.iter().cloned().map(|(kind, icon)| {
-                                let active = self.kind == kind;
-                                Button::new(("resource-navigation", kind as usize))
-                                    .ghost()
-                                    .w_full()
-                                    .h_7()
-                                    .rounded_md()
-                                    .selected(active)
-                                    .disabled(no_context || scope_locked)
-                                    .accessibility_label(kind.label())
-                                    .when(active, |button| {
-                                        button
-                                            .bg(tokens.pane_elevated)
-                                            .border_1()
-                                            .border_color(tokens.hairline_strong)
-                                            .text_color(tokens.text)
-                                    })
-                                    .child(
-                                        div()
+                    .children(SECTIONS.iter().enumerate().map(
+                        |(section_idx, (section, entries))| {
+                            let section_name = *section;
+                            let collapsed = self.collapsed_sections.contains(section_name);
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    Button::new(("sidebar-section", section_idx))
+                                        .ghost()
+                                        .w_full()
+                                        .h_6()
+                                        .px_1p5()
+                                        .rounded_md()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(tokens.muted.opacity(0.85))
+                                                        .child(section_name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .text_color(tokens.muted.opacity(0.65))
+                                                        .child(if collapsed {
+                                                            IconName::ChevronRight
+                                                        } else {
+                                                            IconName::ChevronDown
+                                                        }),
+                                                ),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.collapsed_sections.remove(section_name) {
+                                                this.collapsed_sections.insert(section_name);
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .when(!collapsed, |group| {
+                                    group.children(entries.iter().cloned().map(|(kind, icon)| {
+                                        let active = self.kind == kind;
+                                        Button::new(("resource-navigation", kind as usize))
+                                            .ghost()
                                             .w_full()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(div().w(px(2.5)).h_3p5().rounded_full().bg(
-                                                if active { accent } else { transparent_black() },
-                                            ))
+                                            .h_7()
+                                            .rounded_md()
+                                            .selected(active)
+                                            .disabled(no_context || scope_locked)
+                                            .accessibility_label(kind.label())
+                                            .when(active, |button| {
+                                                button
+                                                    .bg(tokens.pane_elevated)
+                                                    .border_1()
+                                                    .border_color(tokens.hairline_strong)
+                                                    .text_color(tokens.text)
+                                            })
                                             .child(
                                                 div()
+                                                    .w_full()
                                                     .flex()
-                                                    .text_color(if active {
-                                                        accent
-                                                    } else {
-                                                        tokens.muted
-                                                    })
-                                                    .child(icon),
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div().w(px(2.5)).h_3p5().rounded_full().bg(
+                                                            if active {
+                                                                accent
+                                                            } else {
+                                                                transparent_black()
+                                                            },
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .text_color(if active {
+                                                                accent
+                                                            } else {
+                                                                tokens.muted
+                                                            })
+                                                            .child(icon),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_xs()
+                                                            .when(active, |label| {
+                                                                label.font_semibold()
+                                                            })
+                                                            .when(!active, |label| {
+                                                                label.text_color(
+                                                                    tokens.text.opacity(0.88),
+                                                                )
+                                                            })
+                                                            .child(kind.label()),
+                                                    ),
                                             )
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_xs()
-                                                    .when(active, |label| label.font_semibold())
-                                                    .when(!active, |label| {
-                                                        label.text_color(tokens.text.opacity(0.88))
-                                                    })
-                                                    .child(kind.label()),
-                                            ),
-                                    )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.show_kind(kind, window, cx);
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.show_kind(kind, window, cx);
+                                            }))
                                     }))
-                            }))
-                    }))
+                                })
+                        },
+                    ))
                     .when_some(self.kubeconfig.as_ref(), |nav, loaded| {
                         nav.child(
                             div()

@@ -11,7 +11,9 @@ use lente_kube::resources::{
 };
 
 use super::{
-    Browser, PodPanel, loading, namespace_override,
+    Browser, PodPanel,
+    generic_browser::PinnedResource,
+    loading, namespace_override,
     pod_watch_view::PodWatchView,
     service_panel::same_service,
     table_sort::{
@@ -25,11 +27,35 @@ pub(super) enum ResourceKind {
     Overview,
     Pods,
     Deployments,
+    DaemonSets,
+    ReplicaSets,
+    StatefulSets,
+    Jobs,
+    CronJobs,
+    ConfigMaps,
+    Secrets,
+    ResourceQuotas,
+    LimitRanges,
     Services,
+    Endpoints,
+    Ingresses,
+    IngressClasses,
+    NetworkPolicies,
+    GatewayClasses,
+    Gateways,
+    HttpRoutes,
+    GrpcRoutes,
+    PersistentVolumeClaims,
+    PersistentVolumes,
+    StorageClasses,
+    ServiceAccounts,
+    ClusterRoles,
+    Roles,
+    ClusterRoleBindings,
+    RoleBindings,
     Applications,
     Namespaces,
     Nodes,
-    Secrets,
     Events,
     Generic,
     Metrics,
@@ -37,22 +63,203 @@ pub(super) enum ResourceKind {
 }
 
 impl ResourceKind {
-    pub(super) const ALL: [Self; 12] = [
+    pub(super) const ALL: [Self; 36] = [
         Self::Overview,
         Self::Pods,
         Self::Deployments,
+        Self::DaemonSets,
+        Self::ReplicaSets,
+        Self::StatefulSets,
+        Self::Jobs,
+        Self::CronJobs,
+        Self::ConfigMaps,
+        Self::Secrets,
+        Self::ResourceQuotas,
+        Self::LimitRanges,
         Self::Services,
+        Self::Endpoints,
+        Self::Ingresses,
+        Self::IngressClasses,
+        Self::NetworkPolicies,
+        Self::GatewayClasses,
+        Self::Gateways,
+        Self::HttpRoutes,
+        Self::GrpcRoutes,
+        Self::PersistentVolumeClaims,
+        Self::PersistentVolumes,
+        Self::StorageClasses,
+        Self::ServiceAccounts,
+        Self::ClusterRoles,
+        Self::Roles,
+        Self::ClusterRoleBindings,
+        Self::RoleBindings,
         Self::Applications,
         Self::Namespaces,
         Self::Nodes,
-        Self::Secrets,
         Self::Events,
         Self::Generic,
         Self::Metrics,
         Self::Helm,
     ];
 
+    pub(super) fn pinned_resource(self) -> Option<PinnedResource> {
+        Some(match self {
+            Self::DaemonSets => PinnedResource {
+                group: "apps",
+                kind: "DaemonSet",
+                plural: "daemonsets",
+                label: "DaemonSets",
+            },
+            Self::ReplicaSets => PinnedResource {
+                group: "apps",
+                kind: "ReplicaSet",
+                plural: "replicasets",
+                label: "ReplicaSets",
+            },
+            Self::StatefulSets => PinnedResource {
+                group: "apps",
+                kind: "StatefulSet",
+                plural: "statefulsets",
+                label: "StatefulSets",
+            },
+            Self::Jobs => PinnedResource {
+                group: "batch",
+                kind: "Job",
+                plural: "jobs",
+                label: "Jobs",
+            },
+            Self::CronJobs => PinnedResource {
+                group: "batch",
+                kind: "CronJob",
+                plural: "cronjobs",
+                label: "CronJobs",
+            },
+            Self::ConfigMaps => PinnedResource {
+                group: "",
+                kind: "ConfigMap",
+                plural: "configmaps",
+                label: "ConfigMaps",
+            },
+            Self::ResourceQuotas => PinnedResource {
+                group: "",
+                kind: "ResourceQuota",
+                plural: "resourcequotas",
+                label: "Resource Quotas",
+            },
+            Self::LimitRanges => PinnedResource {
+                group: "",
+                kind: "LimitRange",
+                plural: "limitranges",
+                label: "Limit Ranges",
+            },
+            Self::Endpoints => PinnedResource {
+                group: "",
+                kind: "Endpoints",
+                plural: "endpoints",
+                label: "Endpoints",
+            },
+            Self::Ingresses => PinnedResource {
+                group: "networking.k8s.io",
+                kind: "Ingress",
+                plural: "ingresses",
+                label: "Ingresses",
+            },
+            Self::IngressClasses => PinnedResource {
+                group: "networking.k8s.io",
+                kind: "IngressClass",
+                plural: "ingressclasses",
+                label: "Ingress Classes",
+            },
+            Self::NetworkPolicies => PinnedResource {
+                group: "networking.k8s.io",
+                kind: "NetworkPolicy",
+                plural: "networkpolicies",
+                label: "Network Policies",
+            },
+            Self::GatewayClasses => PinnedResource {
+                group: "gateway.networking.k8s.io",
+                kind: "GatewayClass",
+                plural: "gatewayclasses",
+                label: "Gateway Classes",
+            },
+            Self::Gateways => PinnedResource {
+                group: "gateway.networking.k8s.io",
+                kind: "Gateway",
+                plural: "gateways",
+                label: "Gateways",
+            },
+            Self::HttpRoutes => PinnedResource {
+                group: "gateway.networking.k8s.io",
+                kind: "HTTPRoute",
+                plural: "httproutes",
+                label: "HTTP Routes",
+            },
+            Self::GrpcRoutes => PinnedResource {
+                group: "gateway.networking.k8s.io",
+                kind: "GRPCRoute",
+                plural: "grpcroutes",
+                label: "gRPC Routes",
+            },
+            Self::PersistentVolumeClaims => PinnedResource {
+                group: "",
+                kind: "PersistentVolumeClaim",
+                plural: "persistentvolumeclaims",
+                label: "Persistent Volume Claims",
+            },
+            Self::PersistentVolumes => PinnedResource {
+                group: "",
+                kind: "PersistentVolume",
+                plural: "persistentvolumes",
+                label: "Persistent Volumes",
+            },
+            Self::StorageClasses => PinnedResource {
+                group: "storage.k8s.io",
+                kind: "StorageClass",
+                plural: "storageclasses",
+                label: "Storage Classes",
+            },
+            Self::ServiceAccounts => PinnedResource {
+                group: "",
+                kind: "ServiceAccount",
+                plural: "serviceaccounts",
+                label: "Service Accounts",
+            },
+            Self::ClusterRoles => PinnedResource {
+                group: "rbac.authorization.k8s.io",
+                kind: "ClusterRole",
+                plural: "clusterroles",
+                label: "Cluster Roles",
+            },
+            Self::Roles => PinnedResource {
+                group: "rbac.authorization.k8s.io",
+                kind: "Role",
+                plural: "roles",
+                label: "Roles",
+            },
+            Self::ClusterRoleBindings => PinnedResource {
+                group: "rbac.authorization.k8s.io",
+                kind: "ClusterRoleBinding",
+                plural: "clusterrolebindings",
+                label: "Cluster Role Bindings",
+            },
+            Self::RoleBindings => PinnedResource {
+                group: "rbac.authorization.k8s.io",
+                kind: "RoleBinding",
+                plural: "rolebindings",
+                label: "Role Bindings",
+            },
+            _ => return None,
+        })
+    }
+
+    pub(super) fn uses_generic_browser(self) -> bool {
+        self == Self::Generic || self.pinned_resource().is_some()
+    }
+
     pub(super) fn label(self) -> &'static str {
+        if let Some(pinned) = self.pinned_resource() {
+            return pinned.label;
+        }
         match self {
             Self::Overview => "Overview",
             Self::Pods => "Pods",
@@ -66,10 +273,14 @@ impl ResourceKind {
             Self::Generic => "API resources",
             Self::Metrics => "Metrics",
             Self::Helm => "Helm releases",
+            _ => unreachable!("pinned resources return early"),
         }
     }
 
     pub(super) fn loading_label(self) -> &'static str {
+        if self.uses_generic_browser() {
+            return "Preparing API discovery…";
+        }
         match self {
             Self::Overview => "Loading cluster overview…",
             Self::Pods => "Loading pods…",
@@ -80,13 +291,16 @@ impl ResourceKind {
             Self::Nodes => "Loading nodes…",
             Self::Secrets => "Loading Secret metadata…",
             Self::Events => "Loading events…",
-            Self::Generic => "Preparing API discovery…",
             Self::Metrics => "Loading metrics…",
             Self::Helm => "Loading Helm releases…",
+            _ => "Loading resources…",
         }
     }
 
     pub(super) fn error_title(self) -> &'static str {
+        if self.uses_generic_browser() {
+            return "Could not discover API resources";
+        }
         match self {
             Self::Overview => "Could not load the cluster overview",
             Self::Pods => "Could not load pods",
@@ -97,9 +311,9 @@ impl ResourceKind {
             Self::Nodes => "Could not load nodes",
             Self::Secrets => "Could not load Secret metadata",
             Self::Events => "Could not load events",
-            Self::Generic => "Could not discover API resources",
             Self::Metrics => "Could not load metrics",
             Self::Helm => "Could not load Helm releases",
+            _ => "Could not load resources",
         }
     }
 }

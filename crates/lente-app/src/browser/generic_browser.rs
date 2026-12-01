@@ -1,10 +1,9 @@
 use std::{sync::Arc, time::Duration};
 
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Selectable, StyledExt,
+    ActiveTheme, Disableable, IconName, Selectable, StyledExt,
     alert::Alert,
-    button::Button,
-    input::{Textarea, TextareaState},
+    button::{Button, ButtonVariants},
     scroll::Scrollbar,
     searchable_list::{SearchableListItem, SearchableVec},
     select::{Select, SelectEvent, SelectState},
@@ -146,20 +145,67 @@ fn browse_choices(catalog: DiscoveryCatalog) -> (Vec<ResourceChoice>, usize) {
     (choices, catalog.stale_versions.len())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PinnedResource {
+    pub(super) group: &'static str,
+    pub(super) kind: &'static str,
+    pub(super) plural: &'static str,
+    pub(super) label: &'static str,
+}
+
+fn api_version_rank(version: &str) -> (u8, u32, &str) {
+    let rest = version.strip_prefix('v').unwrap_or(version);
+    let digits_end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let major: u32 = rest[..digits_end].parse().unwrap_or(0);
+    let suffix = &rest[digits_end..];
+    let stability = if suffix.is_empty() {
+        3
+    } else if suffix.starts_with("beta") {
+        2
+    } else if suffix.starts_with("alpha") {
+        1
+    } else {
+        0
+    };
+    (stability, major, version)
+}
+
+fn find_pinned_resource(
+    catalog: &[DiscoveredResource],
+    target: PinnedResource,
+) -> Option<DiscoveredResource> {
+    catalog
+        .iter()
+        .filter(|res| {
+            res.api.group == target.group
+                && res.api.kind == target.kind
+                && res.api.plural == target.plural
+        })
+        .max_by(|left, right| {
+            api_version_rank(&left.api.version).cmp(&api_version_rank(&right.api.version))
+        })
+        .cloned()
+}
+
 pub(super) struct GenericBrowser {
     access: ReadAccess,
     namespace: String,
     application_workload: bool,
+    pinned: Option<PinnedResource>,
+    search_query: SharedString,
     runtime: Handle,
     chooser: Entity<SelectState<SearchableVec<ResourceChoice>>>,
     catalog: Load<(usize, usize)>,
+    catalog_resources: Vec<DiscoveredResource>,
     resource: Option<DiscoveredResource>,
     job_resource: Option<DiscoveredResource>,
     cronjob_return: Option<cronjob::ReturnToCronJob>,
     objects: ObjectSnapshot,
     object_export: ObjectExport,
     selected: Option<GenericObjectSummary>,
-    yaml: Load<Entity<TextareaState>>,
+    yaml: Load<(String, ScrollHandle)>,
     summary: Load<ObjectSummary>,
     show_summary: bool,
     summary_request: Option<Task<()>>,
@@ -179,11 +225,13 @@ impl GenericBrowser {
     pub(super) fn new(
         access: ReadAccess,
         namespace: String,
+        pinned: Option<PinnedResource>,
         runtime: Handle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut browser = Self::empty(access, namespace, runtime, window, cx);
+        browser.pinned = pinned;
         let source = browser.access.clone();
         let response = run_on_tokio(&browser.runtime, source.discover());
         browser.catalog = Load::Loading;
@@ -196,6 +244,7 @@ impl GenericBrowser {
                 this.catalog = Load::complete(result, |catalog| {
                     let (options, stale) = browse_choices(catalog);
                     let count = options.len();
+                    this.catalog_resources = options.iter().map(|c| c.0.clone()).collect();
                     this.job_resource = options
                         .iter()
                         .map(|choice| &choice.0)
@@ -206,10 +255,55 @@ impl GenericBrowser {
                     });
                     (count, stale)
                 });
+                if matches!(this.catalog, Load::Ready(_))
+                    && let Some(target) = this.pinned
+                {
+                    let matched = find_pinned_resource(&this.catalog_resources, target);
+                    this.select_resource(matched, cx);
+                }
                 cx.notify();
             });
         }));
         browser
+    }
+
+    pub(super) fn set_pinned(
+        &mut self,
+        target: Option<PinnedResource>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pinned == target {
+            return;
+        }
+        self.pinned = target;
+        self.search_query = SharedString::default();
+        if matches!(self.catalog, Load::Ready(_)) {
+            match target {
+                Some(pinned) => {
+                    let matched = find_pinned_resource(&self.catalog_resources, pinned);
+                    self.select_resource(matched, cx);
+                }
+                None => {
+                    self.clear_objects(cx);
+                    self.resource = None;
+                    self.chooser.update(cx, |chooser, cx| {
+                        chooser.set_selected_index(None, window, cx)
+                    });
+                    cx.notify();
+                }
+            }
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_search_query(&mut self, query: SharedString, cx: &mut Context<Self>) {
+        if self.search_query != query {
+            self.search_query = query;
+            self.scroll.set_offset(point(px(0.), px(0.)));
+            cx.notify();
+        }
     }
 
     pub(super) fn for_application_workload(
@@ -261,9 +355,12 @@ impl GenericBrowser {
             access,
             namespace,
             application_workload: false,
+            pinned: None,
+            search_query: SharedString::default(),
             runtime,
             chooser,
             catalog: Load::Idle,
+            catalog_resources: Vec::new(),
             resource: None,
             job_resource: None,
             cronjob_return: None,
@@ -500,11 +597,9 @@ impl GenericBrowser {
         });
         self.manifest = Some(cx.spawn_in(window, async move |this, cx| {
             let result = response.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update(cx, |this, cx| {
                 if this.row_revision == revision {
-                    this.yaml = Load::complete(result, |text| {
-                        cx.new(|cx| TextareaState::new(window, cx).default_value(text))
-                    });
+                    this.yaml = Load::complete(result, |text| (text, ScrollHandle::default()));
                     cx.notify();
                 }
             });
@@ -540,7 +635,13 @@ impl GenericBrowser {
             .as_ref()
             .map(|back| &back.object)
             .or(self.selected.as_ref());
-        let rows = objects.iter().map(|object| {
+        let query = self.search_query.trim();
+        let filtered: Vec<&GenericObjectSummary> = objects
+            .iter()
+            .filter(|object| query.is_empty() || object.name.contains(query))
+            .collect();
+        let rows = filtered.iter().map(|object| {
+            let object = *object;
             let name = if can_get {
                 let target = object.clone();
                 name_cell(
@@ -551,6 +652,7 @@ impl GenericBrowser {
                         ))),
                         SharedString::from(object.uid.as_deref().unwrap_or_default()),
                     ))
+                    .ghost()
                     .label(object.name.clone())
                     .accessibility_label(format!("Open YAML for {}", object.name))
                     .w_full()
@@ -573,8 +675,12 @@ impl GenericBrowser {
         });
         table(
             "Discovered resource objects",
-            "No objects in this scope.",
-            objects.is_empty(),
+            if query.is_empty() {
+                "No objects in this scope."
+            } else {
+                "No matching objects."
+            },
+            filtered.is_empty(),
             if namespaced { &namespace_column } else { &[] },
             rows,
         )
@@ -859,12 +965,57 @@ impl GenericBrowser {
             (None, None, Load::Failed(error)) => Alert::error("generic-get-error", error.clone())
                 .title("Could not load object YAML")
                 .into_any_element(),
-            (None, None, Load::Ready(yaml)) => Textarea::new(yaml)
-                .h(relative(1.))
-                .readonly(true)
-                .font_family("monospace")
-                .aria_label("Object YAML, read only")
-                .into_any_element(),
+            (None, None, Load::Ready((yaml_raw, yaml_scroll))) => {
+                let copy_yaml = yaml_raw.clone();
+                let line_count = yaml_raw.lines().count();
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(crate::ui::meta_chip(
+                                format!("YAML · {line_count} lines · read-only"),
+                                cx,
+                            ))
+                            .child(
+                                Button::new("copy-generic-yaml")
+                                    .ghost()
+                                    .icon(IconName::Copy)
+                                    .label("Copy YAML")
+                                    .on_click(move |_, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_yaml.clone(),
+                                        ));
+                                        crate::ui::toast_success(
+                                            "YAML copied",
+                                            "Copied object manifest to clipboard.",
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .relative()
+                            .child(crate::ui::yaml::render_yaml_viewer(
+                                "generic-yaml-viewer",
+                                yaml_raw,
+                                yaml_scroll,
+                                cx,
+                            ))
+                            .child(Scrollbar::new(yaml_scroll)),
+                    )
+                    .into_any_element()
+            }
         };
         div()
             .flex_1()
@@ -1009,7 +1160,7 @@ impl Render for GenericBrowser {
                     "No browsable resources were discovered.",
                 ))
             })
-            .when(count > 0, |view| {
+            .when(count > 0 && self.pinned.is_none(), |view| {
                 view.child(
                     Select::new(&self.chooser)
                         .w_full()
@@ -1017,13 +1168,39 @@ impl Render for GenericBrowser {
                         .accessibility_label("Discovered resource and API version"),
                 )
             })
+            .when_some(
+                self.pinned.filter(|_| self.resource.is_none()),
+                |view, target| {
+                    let api_hint = if target.group.is_empty() {
+                        format!("core v1 ({})", target.plural)
+                    } else {
+                        format!("{}/{}", target.group, target.plural)
+                    };
+                    view.child(crate::ui::empty_state(
+                        IconName::Inspector,
+                        format!("{} not available on this cluster", target.label),
+                        format!(
+                            "Cluster API discovery did not advertise {} ({}). Install its CRDs or verify RBAC permissions and refresh.",
+                            target.kind, api_hint
+                        ),
+                        cx,
+                    ))
+                },
+            )
             .when_some(self.resource.as_ref(), |view, resource| {
                 let scope = match resource.scope {
                     Scope::Cluster => "Cluster scoped".into(),
                     Scope::Namespaced => format!("Namespaced · {}", self.namespace),
                 };
                 let selected = self.selected.is_some();
-                view.child(format!("{} · {scope}", resource.api.api_version))
+                view.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(crate::ui::meta_chip(resource.api.api_version.clone(), cx))
+                        .child(crate::ui::meta_chip(scope, cx)),
+                )
                     .when(supports_list(resource), |view| {
                         view.child(self.snapshot_status(cx))
                     })
@@ -1135,8 +1312,8 @@ fn configmap_uid<'a>(
 #[cfg(test)]
 mod tests {
     use super::{
-        DiscoveryCatalog, GenericObjectSummary, browse_choices, configmap_uid, supports_list,
-        supports_watch,
+        DiscoveryCatalog, GenericObjectSummary, PinnedResource, browse_choices, configmap_uid,
+        find_pinned_resource, supports_list, supports_watch,
     };
     use gpui_kit::component::searchable_list::SearchableListItem;
     use lente_kube::discovery::{ApiResource, DiscoveredResource, Scope, verbs};
@@ -1243,5 +1420,33 @@ mod tests {
         )));
         assert!(supports_list(items[0].value()));
         assert!(!supports_list(items[1].value()));
+
+        let gateway_catalog = vec![
+            descriptor(
+                "gateway.networking.k8s.io",
+                "v1beta1",
+                "HTTPRoute",
+                "httproutes",
+                vec![verbs::LIST, verbs::GET],
+            ),
+            descriptor(
+                "gateway.networking.k8s.io",
+                "v1",
+                "HTTPRoute",
+                "httproutes",
+                vec![verbs::LIST, verbs::GET],
+            ),
+        ];
+        let matched = find_pinned_resource(
+            &gateway_catalog,
+            PinnedResource {
+                group: "gateway.networking.k8s.io",
+                kind: "HTTPRoute",
+                plural: "httproutes",
+                label: "HTTP Routes",
+            },
+        )
+        .expect("should resolve HTTPRoute");
+        assert_eq!(matched.api.version, "v1");
     }
 }

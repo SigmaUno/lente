@@ -1,8 +1,6 @@
 use std::fmt::Display;
 
-use gpui_kit::component::{
-    StyledExt, alert::Alert, button::Button, input::TextareaState, table::TableRow,
-};
+use gpui_kit::component::{StyledExt, alert::Alert, button::Button, table::TableRow};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use lente_kube::{
@@ -18,7 +16,7 @@ use super::{GenericBrowser, Load, ObjectSummary, SummaryKind, cell, name_cell, t
 pub(super) struct ReturnToCronJob {
     pub(super) object: GenericObjectSummary,
     details: CronJobDetails,
-    yaml: Load<Entity<TextareaState>>,
+    yaml: Load<(String, ScrollHandle)>,
     scroll: ScrollHandle,
 }
 

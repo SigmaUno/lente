@@ -59,6 +59,7 @@ impl Locale {
             ResourceKind::Generic => "Risorse API",
             ResourceKind::Metrics => "Metriche",
             ResourceKind::Helm => "Release Helm",
+            other => other.label(),
         }
     }
 }

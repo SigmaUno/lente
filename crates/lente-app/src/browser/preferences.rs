@@ -87,6 +87,9 @@ pub(super) fn xdg_config_dir(config: Option<PathBuf>, home: Option<PathBuf>) -> 
 }
 
 fn view_id(kind: ResourceKind) -> &'static str {
+    if let Some(pinned) = kind.pinned_resource() {
+        return pinned.plural;
+    }
     match kind {
         ResourceKind::Overview => "overview",
         ResourceKind::Pods => "pods",
@@ -100,6 +103,7 @@ fn view_id(kind: ResourceKind) -> &'static str {
         ResourceKind::Generic => "api-resources",
         ResourceKind::Metrics => "metrics",
         ResourceKind::Helm => "helm-releases",
+        _ => unreachable!("pinned resources return early"),
     }
 }
 

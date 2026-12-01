@@ -1,4 +1,9 @@
-use std::{collections::HashMap, future::Future, path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    path::PathBuf,
+    sync::Arc,
+};
 
 use gpui_kit::component::{
     ActiveTheme, Disableable, IconName, IndexPath, Selectable, StyledExt,
@@ -228,6 +233,7 @@ pub(crate) struct Browser {
     locale: Locale,
     sidebar_width: Pixels,
     inspector_width: Pixels,
+    collapsed_sections: HashSet<&'static str>,
     contexts: Entity<SelectState<SearchableVec<String>>>,
     namespace_picker: Entity<SelectState<SearchableVec<String>>>,
     available_namespaces: Vec<String>,
@@ -336,6 +342,7 @@ impl Browser {
             locale: Locale::load(),
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             inspector_width: DEFAULT_INSPECTOR_WIDTH,
+            collapsed_sections: HashSet::new(),
             contexts,
             namespace_picker,
             available_namespaces: Vec::new(),
@@ -539,6 +546,12 @@ impl Browser {
             if current_search_change(this.search_input.entity_id(), source.entity_id(), event) {
                 if let BrowserView::Helm(HelmView::Rows(rows)) = &mut this.view {
                     rows.select(None);
+                }
+                if this.kind.uses_generic_browser()
+                    && let Some(generic) = this.generic.clone()
+                {
+                    let query = this.search_input.read(cx).value();
+                    generic.update(cx, |g, cx| g.set_search_query(query, cx));
                 }
                 this.list_scroll.set_offset(point(px(0.), px(0.)));
                 cx.notify();
@@ -854,8 +867,20 @@ impl Browser {
 
     fn show_kind(&mut self, kind: ResourceKind, window: &mut Window, cx: &mut Context<Self>) {
         if !self.mutation_scope_locked(cx) && self.context.is_some() && self.kind != kind {
+            let reuse_generic = self.kind.uses_generic_browser()
+                && kind.uses_generic_browser()
+                && matches!(self.view, BrowserView::Generic)
+                && self.generic.is_some();
             self.set_kind(kind, window, cx);
-            self.load_resources(false, cx);
+            if reuse_generic {
+                self.clear_pod(cx);
+                if let Some(generic) = self.generic.clone() {
+                    generic.update(cx, |g, cx| g.set_pinned(kind.pinned_resource(), window, cx));
+                }
+                cx.notify();
+            } else {
+                self.load_resources(false, cx);
+            }
         }
     }
 
@@ -1133,7 +1158,7 @@ impl Browser {
                     ResourceKind::Applications => {
                         applications::from_result(list_application_groups(config).await)
                     }
-                    ResourceKind::Generic => BrowserView::Generic,
+                    k if k.uses_generic_browser() => BrowserView::Generic,
                     _ => unreachable!("watched resources use WatchCache or dedicated refresh"),
                 }
             })
@@ -1639,7 +1664,9 @@ impl Render for Browser {
                 (self.read_access(), self.effective_namespace.clone())
         {
             let runtime = self.runtime.handle().clone();
-            let generic = cx.new(|cx| GenericBrowser::new(access, namespace, runtime, window, cx));
+            let pinned = self.kind.pinned_resource();
+            let generic =
+                cx.new(|cx| GenericBrowser::new(access, namespace, pinned, runtime, window, cx));
             self.install_generic(generic, window, cx);
         }
         self.node_requests
@@ -2168,13 +2195,11 @@ impl Render for Browser {
                         )
                     })
                     .when(
-                        !matches!(
-                            self.kind,
-                            ResourceKind::Generic
-                                | ResourceKind::Overview
-                                | ResourceKind::Secrets
-                                | ResourceKind::Helm
-                        ),
+                        !self.kind.uses_generic_browser()
+                            && !matches!(
+                                self.kind,
+                                ResourceKind::Overview | ResourceKind::Secrets | ResourceKind::Helm
+                            ),
                         |bar| bar.child(self.csv_export_button(cx)),
                     )
                     .child(
@@ -2182,7 +2207,7 @@ impl Render for Browser {
                             .icon(IconName::RotateCw)
                             .label(if watch.is_some() || self.resource_watch_status.is_some() {
                                 "Restart watch"
-                            } else if self.kind == ResourceKind::Generic {
+                            } else if self.kind.uses_generic_browser() {
                                 "Refresh discovery"
                             } else {
                                 "Refresh"
@@ -2398,7 +2423,7 @@ async fn list_session(kind: ResourceKind, session: KubeSession) -> BrowserView {
         ResourceKind::Applications => {
             applications::from_result(session.list_application_groups().await)
         }
-        ResourceKind::Generic => BrowserView::Generic,
+        k if k.uses_generic_browser() => BrowserView::Generic,
         _ => unreachable!("watched resources use WatchCache or dedicated refresh"),
     }
 }
