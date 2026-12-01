@@ -6,7 +6,6 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, SharedString, px};
-pub(super) use lente_kube::node_inventory::list_nodes;
 use lente_kube::node_inventory::{NodeInventoryError, NodeReadyState, NodeSummary};
 
 use super::{

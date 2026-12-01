@@ -45,6 +45,7 @@ use crate::{
     },
     pvc_usage::{self, BoundPvc, PodPvcSelection, PvcUsage, PvcUsageError},
     resource_metrics::{self, MetricsError, ResourceMetric},
+    resource_watch::{self, ResourceWatchState},
     resources::{
         self, DeploymentSummary, EventSummary, NamespaceSummary, ResourceListError, ServiceSummary,
     },
@@ -108,6 +109,48 @@ impl KubeSession {
         updates: tokio::sync::watch::Sender<PodWatchState>,
     ) -> Result<(), PodWatchError> {
         pod_watch::watch_pods(&self.client, updates).await
+    }
+
+    pub async fn watch_deployments(
+        &self,
+        updates: tokio::sync::watch::Sender<ResourceWatchState<DeploymentSummary>>,
+    ) {
+        resource_watch::watch_deployments_with_client(&self.client, updates).await
+    }
+
+    pub async fn watch_services(
+        &self,
+        updates: tokio::sync::watch::Sender<ResourceWatchState<ServiceSummary>>,
+    ) {
+        resource_watch::watch_services_with_client(&self.client, updates).await
+    }
+
+    pub async fn watch_namespaces(
+        &self,
+        updates: tokio::sync::watch::Sender<ResourceWatchState<NamespaceSummary>>,
+    ) {
+        resource_watch::watch_namespaces_with_client(&self.client, updates).await
+    }
+
+    pub async fn watch_nodes(
+        &self,
+        updates: tokio::sync::watch::Sender<ResourceWatchState<NodeSummary>>,
+    ) {
+        resource_watch::watch_nodes_with_client(&self.client, updates).await
+    }
+
+    pub async fn watch_secret_metadata(
+        &self,
+        updates: tokio::sync::watch::Sender<ResourceWatchState<SecretMetadata>>,
+    ) {
+        resource_watch::watch_secret_metadata_with_client(&self.client, updates).await
+    }
+
+    pub async fn watch_helm_revisions(
+        &self,
+        updates: tokio::sync::watch::Sender<ResourceWatchState<HelmReleaseRevision>>,
+    ) {
+        resource_watch::watch_helm_revisions_with_client(&self.client, updates).await
     }
 
     pub async fn list_deployments(&self) -> Result<Vec<DeploymentSummary>, ResourceListError> {

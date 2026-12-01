@@ -1,7 +1,6 @@
 use gpui_kit::component::{alert::Alert, table::TableRow};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, div, px};
-pub(super) use lente_kube::secret_metadata::list_secret_metadata;
 use lente_kube::secret_metadata::{SecretMetadata, SecretMetadataError};
 
 use super::{

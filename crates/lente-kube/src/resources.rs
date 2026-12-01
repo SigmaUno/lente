@@ -229,16 +229,17 @@ pub(crate) async fn namespaces(
     client: &Client,
 ) -> Result<Vec<NamespaceSummary>, ResourceListError> {
     let items = list::<Namespace>(client, None).await?;
-    Ok(items
-        .into_iter()
-        .map(|item| NamespaceSummary {
-            name: item.metadata.name.unwrap_or_default(),
-            phase: item
-                .status
-                .and_then(|status| status.phase)
-                .unwrap_or_else(|| "Unknown".into()),
-        })
-        .collect())
+    Ok(items.into_iter().map(namespace_summary).collect())
+}
+
+pub(crate) fn namespace_summary(item: Namespace) -> NamespaceSummary {
+    NamespaceSummary {
+        name: item.metadata.name.unwrap_or_default(),
+        phase: item
+            .status
+            .and_then(|status| status.phase)
+            .unwrap_or_else(|| "Unknown".into()),
+    }
 }
 
 pub(crate) async fn events(client: &Client) -> Result<Vec<EventSummary>, ResourceListError> {
@@ -451,7 +452,7 @@ where
         .map(|snapshot| snapshot.items)
 }
 
-async fn bounded_snapshot<K>(
+pub(crate) async fn bounded_snapshot<K>(
     client: &Client,
     namespace: Option<&str>,
     base_params: ListParams,

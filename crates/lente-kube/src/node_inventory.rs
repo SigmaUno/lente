@@ -271,6 +271,55 @@ impl NodeEntry {
     }
 }
 
+pub(crate) fn summarize_core_node(node: Node) -> Result<NodeSummary, NodeInventoryError> {
+    let metadata = node.metadata;
+    let name = metadata
+        .name
+        .filter(|name| dns_subdomain(name))
+        .ok_or(NodeInventoryError::InvalidResponse)?;
+    let uid = metadata
+        .uid
+        .filter(|uid| !uid.is_empty() && !uid.chars().any(|c| c.is_control() || c.is_whitespace()))
+        .ok_or(NodeInventoryError::InvalidResponse)?;
+    if metadata
+        .namespace
+        .is_some_and(|namespace| !namespace.is_empty())
+    {
+        return Err(NodeInventoryError::InvalidResponse);
+    }
+    let labels = metadata.labels.unwrap_or_default();
+    let label = |key: &str| nonempty(labels.get(key).cloned());
+    let status = node.status.unwrap_or_default();
+    let ready = status
+        .conditions
+        .iter()
+        .flatten()
+        .find(|condition| condition.type_ == "Ready");
+    let info = status.node_info.unwrap_or_default();
+    Ok(NodeSummary {
+        name,
+        uid,
+        ready: match ready.map(|condition| condition.status.as_str()) {
+            Some("True") => NodeReadyState::Ready,
+            Some("False") => NodeReadyState::NotReady,
+            _ => NodeReadyState::Unknown,
+        },
+        schedulable: !node
+            .spec
+            .and_then(|spec| spec.unschedulable)
+            .unwrap_or_default(),
+        kubelet_version: nonempty(Some(info.kubelet_version)),
+        operating_system: nonempty(Some(info.operating_system)),
+        architecture: nonempty(Some(info.architecture)),
+        region: label("topology.kubernetes.io/region"),
+        zone: label("topology.kubernetes.io/zone"),
+        node_pool: label("cloud.google.com/gke-nodepool")
+            .or_else(|| label("eks.amazonaws.com/nodegroup"))
+            .or_else(|| label("kubernetes.azure.com/agentpool"))
+            .or_else(|| label("karpenter.sh/nodepool")),
+    })
+}
+
 fn nonempty(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.trim().is_empty() && !value.chars().any(char::is_control))
 }

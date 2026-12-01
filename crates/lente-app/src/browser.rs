@@ -22,11 +22,13 @@ use lente_kube::{
     kubeconfig::{KubeconfigInputError, TrustedKubeconfig},
     pod_watch::watch_pods_from_config,
     resource_metrics::{MetricsError, ResourceMetric},
-    resources::{
-        ResourceListError, ServiceSummary, list_deployments, list_events,
-        list_events_all_namespaces, list_namespaces, list_services,
+    resource_watch::{
+        ResourceWatchState, ResourceWatchStatus, watch_deployments, watch_helm_revisions,
+        watch_namespaces, watch_nodes, watch_secret_metadata, watch_services,
     },
+    resources::{ResourceListError, ServiceSummary, list_events, list_events_all_namespaces},
     session::KubeSession,
+    watch_cache::{WatchCache, WatchScopeKey, WatchedResource},
 };
 use tokio::{
     runtime::{Builder, Handle, Runtime},
@@ -103,6 +105,7 @@ enum BrowserView {
     Helm(HelmView),
     Ready(Resources),
     ResourceError(ResourceListError),
+    WatchError(String),
     Problem(&'static str, &'static str),
 }
 
@@ -221,6 +224,8 @@ pub(crate) struct Browser {
     metrics_kind: MetricsKind,
     metrics_revision: u64,
     resource_revision: u64,
+    watch_cache: WatchCache,
+    resource_watch_status: Option<ResourceWatchStatus>,
     metrics_history: MetricsHistory,
     node_actions: NodeActions,
     node_requests: NodeRequests,
@@ -315,6 +320,8 @@ impl Browser {
             metrics_kind: MetricsKind::default(),
             metrics_revision: 0,
             resource_revision: 0,
+            watch_cache: WatchCache::new(),
+            resource_watch_status: None,
             metrics_history: MetricsHistory::default(),
             node_actions: NodeActions::default(),
             node_requests: NodeRequests::default(),
@@ -449,6 +456,8 @@ impl Browser {
     }
 
     fn clear_scope_data(&mut self) {
+        self.watch_cache.clear_all();
+        self.resource_watch_status = None;
         self.table_sorts.clear();
         self.event_scope = EventScope::default();
         self.credentials.clear();
@@ -727,12 +736,13 @@ impl Browser {
         if self.kind == ResourceKind::Events && self.events_refresh.request_now() {
             return;
         }
-        let restart_pods = self.kind == ResourceKind::Pods
-            && matches!(self.view, BrowserView::Ready(Resources::Pods(_)));
-        self.load_resources(restart_pods, cx);
+        let restart = (self.kind == ResourceKind::Pods
+            && matches!(self.view, BrowserView::Ready(Resources::Pods(_))))
+            || is_cached_watch_kind(self.kind);
+        self.load_resources(restart, cx);
     }
 
-    fn load_resources(&mut self, restart_pods: bool, cx: &mut Context<Self>) {
+    fn load_resources(&mut self, restart_watch: bool, cx: &mut Context<Self>) {
         if self.mutation_scope_locked(cx) {
             return;
         }
@@ -742,7 +752,7 @@ impl Browser {
         let metrics_revision = self.metrics_revision;
         self.resource_revision = self.resource_revision.wrapping_add(1);
         let resource_revision = self.resource_revision;
-        if !restart_pods {
+        if !restart_watch {
             self.clear_deployment(cx);
             self.clear_service(cx);
             self.clear_pod(cx);
@@ -750,13 +760,14 @@ impl Browser {
         }
         self.clear_generic(cx);
         self.events_refresh = EventsRefresh::default();
+        self.resource_watch_status = None;
         drop(self.request.take());
         let (Some(kubeconfig), Some(context)) = (self.kubeconfig(), self.context.clone()) else {
             self.view = BrowserView::ChooseContext;
             cx.notify();
             return;
         };
-        if restart_pods && let BrowserView::Ready(Resources::Pods(watch)) = &mut self.view {
+        if restart_watch && let BrowserView::Ready(Resources::Pods(watch)) = &mut self.view {
             watch.restarting();
         } else {
             self.view = BrowserView::LoadingResources;
@@ -772,10 +783,22 @@ impl Browser {
                     .is_none_or(|namespace| scope.namespace == namespace)
         });
         if let Some(session) = session.cloned() {
-            self.effective_namespace = Some(session.scope().namespace.to_owned());
+            let namespace = session.scope().namespace.to_owned();
+            self.effective_namespace = Some(namespace.clone());
             if kind == ResourceKind::Pods {
                 self.watch_pods(
                     move |updates| async move { session.watch_pods(updates).await },
+                    cx,
+                );
+                return;
+            }
+            if is_cached_watch_kind(kind) {
+                self.start_cached_watch(
+                    kind,
+                    context,
+                    namespace,
+                    restart_watch,
+                    WatchSource::Session(session),
                     cx,
                 );
                 return;
@@ -829,10 +852,10 @@ impl Browser {
             return;
         }
         let namespace = self.namespace_override.clone();
-        let select =
-            cx.background_spawn(
-                async move { kubeconfig.select(Some(&context), namespace.as_deref()) },
-            );
+        let select_context = context.clone();
+        let select = cx.background_spawn(async move {
+            kubeconfig.select(Some(&select_context), namespace.as_deref())
+        });
         let runtime = self.runtime.handle().clone();
         self.request = Some(cx.spawn(async move |this, cx| {
             let config = match select.await {
@@ -859,6 +882,22 @@ impl Browser {
                     if this.resource_revision == resource_revision {
                         this.effective_namespace = Some(namespace);
                         this.watch_pods(move |updates| watch_pods_from_config(config, updates), cx);
+                    }
+                });
+                return;
+            }
+            if is_cached_watch_kind(kind) {
+                let _ = this.update(cx, |this, cx| {
+                    if this.resource_revision == resource_revision {
+                        this.effective_namespace = Some(namespace.clone());
+                        this.start_cached_watch(
+                            kind,
+                            context,
+                            namespace,
+                            restart_watch,
+                            WatchSource::Config(Box::new(config)),
+                            cx,
+                        );
                     }
                 });
                 return;
@@ -931,46 +970,15 @@ impl Browser {
             }
             let result = run_on_tokio(&runtime, async move {
                 match kind {
-                    ResourceKind::Pods => unreachable!("pods are watched"),
-                    ResourceKind::Metrics => unreachable!("metrics use ReadAccess"),
-                    ResourceKind::Overview => {
-                        return load_overview(config)
-                            .await
-                            .map_or_else(BrowserView::ResourceError, BrowserView::Overview);
-                    }
-                    ResourceKind::Deployments => list_deployments(config)
+                    ResourceKind::Overview => load_overview(config)
                         .await
-                        .map(Resources::Deployments)
-                        .map_err(BrowserView::ResourceError),
-                    ResourceKind::Services => list_services(config)
-                        .await
-                        .map(Resources::Services)
-                        .map_err(BrowserView::ResourceError),
+                        .map_or_else(BrowserView::ResourceError, BrowserView::Overview),
                     ResourceKind::Applications => {
-                        return applications::from_result(list_application_groups(config).await);
+                        applications::from_result(list_application_groups(config).await)
                     }
-                    ResourceKind::Namespaces => list_namespaces(config)
-                        .await
-                        .map(Resources::Namespaces)
-                        .map_err(BrowserView::ResourceError),
-                    ResourceKind::Nodes => {
-                        return BrowserView::Nodes(node_view::list_nodes(config).await.into());
-                    }
-                    ResourceKind::Events => unreachable!("events use scoped refresh"),
-                    ResourceKind::Generic => return BrowserView::Generic,
-                    ResourceKind::Secrets => {
-                        return BrowserView::Secrets(
-                            secret_view::list_secret_metadata(config).await.into(),
-                        );
-                    }
-                    ResourceKind::Helm => {
-                        return BrowserView::Helm(
-                            helm_view::list_helm_revisions(config).await.into(),
-                        );
-                    }
+                    ResourceKind::Generic => BrowserView::Generic,
+                    _ => unreachable!("watched resources use WatchCache or dedicated refresh"),
                 }
-                .map(BrowserView::Ready)
-                .unwrap_or_else(|error| error)
             })
             .await;
             let _ = this.update(cx, |this, cx| {
@@ -985,6 +993,179 @@ impl Browser {
             });
         }));
         cx.notify();
+    }
+
+    fn start_cached_watch(
+        &mut self,
+        kind: ResourceKind,
+        context: String,
+        namespace: String,
+        restart: bool,
+        source: WatchSource,
+        cx: &mut Context<Self>,
+    ) {
+        match kind {
+            ResourceKind::Deployments => {
+                let key =
+                    WatchScopeKey::namespaced(context, namespace, WatchedResource::Deployments);
+                self.subscribe_cached_watch(
+                    key,
+                    restart,
+                    move |tx| async move {
+                        match source {
+                            WatchSource::Session(s) => s.watch_deployments(tx).await,
+                            WatchSource::Config(c) => watch_deployments(*c, tx).await,
+                        }
+                    },
+                    |items| BrowserView::Ready(Resources::Deployments(items.to_vec())),
+                    cx,
+                );
+            }
+            ResourceKind::Services => {
+                let key = WatchScopeKey::namespaced(context, namespace, WatchedResource::Services);
+                self.subscribe_cached_watch(
+                    key,
+                    restart,
+                    move |tx| async move {
+                        match source {
+                            WatchSource::Session(s) => s.watch_services(tx).await,
+                            WatchSource::Config(c) => watch_services(*c, tx).await,
+                        }
+                    },
+                    |items| BrowserView::Ready(Resources::Services(items.to_vec())),
+                    cx,
+                );
+            }
+            ResourceKind::Namespaces => {
+                let key = WatchScopeKey::cluster(context, WatchedResource::Namespaces);
+                self.subscribe_cached_watch(
+                    key,
+                    restart,
+                    move |tx| async move {
+                        match source {
+                            WatchSource::Session(s) => s.watch_namespaces(tx).await,
+                            WatchSource::Config(c) => watch_namespaces(*c, tx).await,
+                        }
+                    },
+                    |items| BrowserView::Ready(Resources::Namespaces(items.to_vec())),
+                    cx,
+                );
+            }
+            ResourceKind::Nodes => {
+                let key = WatchScopeKey::cluster(context, WatchedResource::Nodes);
+                self.subscribe_cached_watch(
+                    key,
+                    restart,
+                    move |tx| async move {
+                        match source {
+                            WatchSource::Session(s) => s.watch_nodes(tx).await,
+                            WatchSource::Config(c) => watch_nodes(*c, tx).await,
+                        }
+                    },
+                    |items| BrowserView::Nodes(Ok(items.to_vec()).into()),
+                    cx,
+                );
+            }
+            ResourceKind::Secrets => {
+                let key = WatchScopeKey::namespaced(context, namespace, WatchedResource::Secrets);
+                self.subscribe_cached_watch(
+                    key,
+                    restart,
+                    move |tx| async move {
+                        match source {
+                            WatchSource::Session(s) => s.watch_secret_metadata(tx).await,
+                            WatchSource::Config(c) => watch_secret_metadata(*c, tx).await,
+                        }
+                    },
+                    |items| BrowserView::Secrets(Ok(items.to_vec()).into()),
+                    cx,
+                );
+            }
+            ResourceKind::Helm => {
+                let key = WatchScopeKey::namespaced(context, namespace, WatchedResource::Helm);
+                self.subscribe_cached_watch(
+                    key,
+                    restart,
+                    move |tx| async move {
+                        match source {
+                            WatchSource::Session(s) => s.watch_helm_revisions(tx).await,
+                            WatchSource::Config(c) => watch_helm_revisions(*c, tx).await,
+                        }
+                    },
+                    |items| BrowserView::Helm(Ok(items.to_vec()).into()),
+                    cx,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn subscribe_cached_watch<T, Fut>(
+        &mut self,
+        key: WatchScopeKey,
+        restart: bool,
+        runner: impl FnOnce(tokio::sync::watch::Sender<ResourceWatchState<T>>) -> Fut,
+        map_items: impl Fn(&[T]) -> BrowserView + 'static,
+        cx: &mut Context<Self>,
+    ) where
+        T: Clone + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        if restart {
+            self.watch_cache.invalidate(&key);
+        }
+        let revision = self.resource_revision;
+        let _guard = self.runtime.handle().enter();
+        let mut subscription = self.watch_cache.subscribe(key, runner);
+        drop(_guard);
+
+        let initial = subscription.latest();
+        self.apply_watch_state(initial, &map_items);
+        self.request = Some(cx.spawn(async move |this, cx| {
+            let runtime = match this.update(cx, |this, _| this.runtime.handle().clone()) {
+                Ok(handle) => handle,
+                Err(_) => return,
+            };
+            loop {
+                let next = run_on_tokio(&runtime, async move {
+                    let changed = subscription.receiver().changed().await;
+                    (changed.is_ok(), subscription)
+                })
+                .await;
+                let Ok((true, sub)) = next else {
+                    break;
+                };
+                subscription = sub;
+                let state = subscription.latest();
+                let keep = this
+                    .update(cx, |this, cx| {
+                        if this.resource_revision != revision {
+                            return false;
+                        }
+                        this.apply_watch_state(state, &map_items);
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn apply_watch_state<T>(
+        &mut self,
+        state: ResourceWatchState<T>,
+        map_items: &impl Fn(&[T]) -> BrowserView,
+    ) {
+        self.resource_watch_status = Some(state.status.clone());
+        if let Some(items) = state.items {
+            self.view = map_items(&items);
+        } else if let ResourceWatchStatus::Failed(error) = state.status {
+            self.view = BrowserView::WatchError(error);
+        }
     }
 
     fn read_access(&self) -> Option<ReadAccess> {
@@ -1479,6 +1660,9 @@ impl Render for Browser {
                     })
                     .into_any_element()
             }
+            BrowserView::WatchError(detail) => Alert::error("browser-error", detail.clone())
+                .title(load_error)
+                .into_any_element(),
             BrowserView::Problem(title, detail) => Alert::error("browser-error", *detail)
                 .title(*title)
                 .into_any_element(),
@@ -1762,6 +1946,30 @@ impl Render for Browser {
                                 }),
                         )
                     })
+                    .when_some(self.resource_watch_status.as_ref(), |bar, status| {
+                        let color = match status {
+                            ResourceWatchStatus::Live => theme.success,
+                            ResourceWatchStatus::PollingFallback(_)
+                            | ResourceWatchStatus::Reconnecting(_) => theme.warning,
+                            ResourceWatchStatus::Failed(_) => theme.danger,
+                            ResourceWatchStatus::Loading => theme.muted_foreground,
+                        };
+                        let label = status.label();
+                        let message = status.message().map(str::to_owned);
+                        bar.child(
+                            div()
+                                .id("resource-watch-status")
+                                .role(Role::Status)
+                                .child(status_pill(label, color))
+                                .when_some(message, |pill, message| {
+                                    pill.aria_label(format!("{label}. {message}")).tooltip(
+                                        move |window, cx| {
+                                            Tooltip::new(message.clone()).build(window, cx)
+                                        },
+                                    )
+                                }),
+                        )
+                    })
                     .when(
                         !matches!(
                             self.kind,
@@ -1775,7 +1983,7 @@ impl Render for Browser {
                     .child(
                         Button::new("refresh-resources")
                             .icon(IconName::RotateCw)
-                            .label(if watch.is_some() {
+                            .label(if watch.is_some() || self.resource_watch_status.is_some() {
                                 "Restart watch"
                             } else if self.kind == ResourceKind::Generic {
                                 "Refresh discovery"
@@ -1905,46 +2113,35 @@ fn run_on_tokio<T: Send + 'static>(
     response
 }
 
+enum WatchSource {
+    Session(KubeSession),
+    Config(Box<lente_kube::resource_watch::WatchConfig>),
+}
+
+fn is_cached_watch_kind(kind: ResourceKind) -> bool {
+    matches!(
+        kind,
+        ResourceKind::Deployments
+            | ResourceKind::Services
+            | ResourceKind::Namespaces
+            | ResourceKind::Nodes
+            | ResourceKind::Secrets
+            | ResourceKind::Helm
+    )
+}
+
 async fn list_session(kind: ResourceKind, session: KubeSession) -> BrowserView {
     match kind {
-        ResourceKind::Pods => unreachable!("pods are watched"),
-        ResourceKind::Metrics => unreachable!("metrics use ReadAccess"),
-        ResourceKind::Overview => {
-            return session
-                .load_overview()
-                .await
-                .map_or_else(BrowserView::ResourceError, BrowserView::Overview);
-        }
-        ResourceKind::Deployments => session
-            .list_deployments()
+        ResourceKind::Overview => session
+            .load_overview()
             .await
-            .map(Resources::Deployments)
-            .map_err(BrowserView::ResourceError),
-        ResourceKind::Services => session
-            .list_services()
-            .await
-            .map(Resources::Services)
-            .map_err(BrowserView::ResourceError),
+            .map_or_else(BrowserView::ResourceError, BrowserView::Overview),
         ResourceKind::Applications => {
-            return applications::from_result(session.list_application_groups().await);
+            applications::from_result(session.list_application_groups().await)
         }
-        ResourceKind::Namespaces => session
-            .list_namespaces()
-            .await
-            .map(Resources::Namespaces)
-            .map_err(BrowserView::ResourceError),
-        ResourceKind::Nodes => return BrowserView::Nodes(session.list_nodes().await.into()),
-        ResourceKind::Events => unreachable!("events use scoped refresh"),
-        ResourceKind::Generic => return BrowserView::Generic,
-        ResourceKind::Secrets => {
-            return BrowserView::Secrets(session.list_secret_metadata().await.into());
-        }
-        ResourceKind::Helm => {
-            return BrowserView::Helm(session.list_helm_revisions().await.into());
-        }
+        ResourceKind::Generic => BrowserView::Generic,
+        _ => unreachable!("watched resources use WatchCache or dedicated refresh"),
     }
-    .map(BrowserView::Ready)
-    .unwrap_or_else(|error| error)
 }
 
 fn config_problem(error: KubeconfigInputError) -> BrowserView {

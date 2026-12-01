@@ -8,7 +8,6 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-pub(super) use lente_kube::helm_inventory::list_helm_revisions;
 use lente_kube::{helm_inventory::HelmReleaseRevision, secret_metadata::SecretMetadataError};
 
 use super::{
