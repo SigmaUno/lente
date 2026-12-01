@@ -9,7 +9,6 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     env, fs, io,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
@@ -205,6 +204,8 @@ impl LocalPtySession {
             working_directory: config.working_directory,
             drain_on_exit: true,
             env: env_vars,
+            #[cfg(target_os = "windows")]
+            escape_args: false,
         };
 
         let pty = tty::new(&pty_options, win_size, 0)?;
@@ -307,13 +308,25 @@ impl Drop for LocalPtySession {
 /// environment (so `~/.local/bin`, `~/.cargo/bin`, `nvm`, `mise`, `bun`, API
 /// keys, etc. are on `PATH`) and immediately `exec`s `command`.
 pub(crate) fn build_exec_shell(command: &str) -> Shell {
-    let shell_path = env::var("SHELL")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "/bin/sh".to_owned());
-    build_exec_shell_for(&shell_path, command)
+    #[cfg(target_os = "windows")]
+    {
+        let comspec = env::var("COMSPEC")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "cmd.exe".to_owned());
+        Shell::new(comspec, vec!["/C".to_owned(), command.trim().to_owned()])
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let shell_path = env::var("SHELL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_owned());
+        build_exec_shell_for(&shell_path, command)
+    }
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn build_exec_shell_for(shell_path: &str, command: &str) -> Shell {
     let shell_name = Path::new(shell_path)
         .file_name()
@@ -368,10 +381,22 @@ pub(crate) fn detect_installed_ai_clis() -> Vec<String> {
     found
 }
 
+#[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
     fs::metadata(path)
         .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
         .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    if path.is_file() {
+        return true;
+    }
+    ["exe", "cmd", "bat"]
+        .iter()
+        .any(|ext| path.with_extension(ext).is_file())
 }
 
 /// Resolve the default AI CLI command: persisted preference → first detected
