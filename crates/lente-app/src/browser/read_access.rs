@@ -29,7 +29,14 @@ use lente_kube::{
     pod_details::{PodDetails, describe_pod},
     pod_eviction::PodEvictor,
     pod_logs::{PodLogOptions, stream_pod_logs},
+    pod_session::{
+        PodSessionError, PodSessionEvent, PodSessionHandle, PodSessionRequest, open_pod_session,
+    },
     pod_trivy::{PodReportLinks, list_pod_report_links},
+    port_forward::{
+        PortForwardError, PortForwardHandle, PortForwardRequest, PortForwardState,
+        start_port_forward,
+    },
     prometheus_history::{
         HistoryRange, PodHistory, PodHistoryTarget, ServiceProxySource, pod_history,
     },
@@ -83,6 +90,44 @@ pub(super) enum ReadAccess {
 }
 
 impl ReadAccess {
+    pub(super) async fn open_pod_session(
+        self,
+        request: PodSessionRequest,
+    ) -> Result<(PodSessionHandle, mpsc::Receiver<PodSessionEvent>), PodSessionError> {
+        match self {
+            Self::Approved(session) => session.open_pod_session(request).await,
+            Self::Static {
+                kubeconfig,
+                context,
+                namespace,
+            } => {
+                let config = kubeconfig
+                    .select(Some(&context), Some(&namespace))
+                    .map_err(|_| PodSessionError::Credentials)?;
+                open_pod_session(config, request).await
+            }
+        }
+    }
+
+    pub(super) async fn start_port_forward(
+        self,
+        request: PortForwardRequest,
+    ) -> Result<(PortForwardHandle, watch::Receiver<PortForwardState>), PortForwardError> {
+        match self {
+            Self::Approved(session) => session.start_port_forward(request).await,
+            Self::Static {
+                kubeconfig,
+                context,
+                namespace,
+            } => {
+                let config = kubeconfig
+                    .select(Some(&context), Some(&namespace))
+                    .map_err(|_| PortForwardError::Credentials)?;
+                start_port_forward(config, request).await
+            }
+        }
+    }
+
     pub(super) async fn verify_bound_pvc(self, name: &str) -> Result<BoundPvc, String> {
         match self {
             Self::Approved(session) => session.verify_bound_pvc(name).await,

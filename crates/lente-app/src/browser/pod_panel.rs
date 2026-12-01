@@ -31,7 +31,9 @@ mod delete;
 mod eviction;
 mod evidence;
 mod log_export;
+mod port_forward;
 mod prometheus;
+mod sessions;
 mod trivy;
 mod volumes;
 
@@ -40,7 +42,9 @@ pub(super) use delete::PodDeleteEvent;
 use eviction::{EVICTION_TAB, EvictionAction};
 use evidence::EvidencePreview;
 use log_export::LogExport;
+use port_forward::{PORT_FORWARD_TAB, PortForwardView};
 use prometheus::{PROMETHEUS_TAB, PrometheusView};
+use sessions::{SESSIONS_TAB, SessionView};
 use trivy::{TRIVY_TAB, TrivyView};
 use volumes::{VOLUMES_TAB, VolumeUsageView};
 
@@ -269,6 +273,8 @@ pub(super) struct PodPanel {
     prometheus: PrometheusView,
     volumes: VolumeUsageView,
     trivy: TrivyView,
+    session: SessionView,
+    port_forward: PortForwardView,
     tab: usize,
     containers: Entity<SelectState<SearchableVec<String>>>,
     container: Option<String>,
@@ -300,6 +306,8 @@ impl PodPanel {
         let log_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter logs"));
         let prometheus = PrometheusView::new(window, cx);
         let volumes = VolumeUsageView::new(window, cx);
+        let session = SessionView::new(window, cx);
+        let port_forward = PortForwardView::new(window, cx);
         let subscriptions = [
             cx.subscribe_in(
                 &containers,
@@ -352,6 +360,8 @@ impl PodPanel {
             prometheus,
             volumes,
             trivy: TrivyView::new(cx),
+            session,
+            port_forward,
             tab: 0,
             containers,
             container: None,
@@ -375,6 +385,7 @@ impl PodPanel {
         self.volumes
             .set_claims(details.persistent_volume_claims, window, cx);
         self.container = details.containers.first().cloned();
+        self.session.set_default_container(self.container.clone());
         self.available_containers = details.containers.clone();
         self.containers.update(cx, |state, cx| {
             state.set_items(SearchableVec::from(details.containers), window, cx);
@@ -517,6 +528,8 @@ impl PodPanel {
         self.prometheus.cancel();
         self.volumes.cancel();
         self.trivy.cancel();
+        self.session.cancel();
+        self.port_forward.cancel();
     }
 
     pub(super) fn reconcile_target(&mut self, pods: &[PodSummary]) -> bool {
@@ -1054,6 +1067,8 @@ impl Render for PodPanel {
             PROMETHEUS_TAB => self.prometheus_view(cx),
             VOLUMES_TAB => self.volume_usage_view(cx),
             TRIVY_TAB => self.trivy.render(cx),
+            SESSIONS_TAB => self.session_view(cx),
+            PORT_FORWARD_TAB => self.port_forward_view(cx),
             1 => Textarea::new(yaml)
                 .h(relative(1.))
                 .readonly(true)
@@ -1118,6 +1133,8 @@ impl Render for PodPanel {
                         "Prometheus history",
                         "Volume usage",
                         "Security reports",
+                        "Sessions",
+                        "Port Forward",
                     ])
                     .selected_index(self.tab)
                     .on_click(cx.listener(|this, tab, _, cx| this.change_tab(*tab, cx))),

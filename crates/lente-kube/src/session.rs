@@ -33,9 +33,13 @@ use crate::{
     pod_details::{self, PodDetails, PodDetailsError},
     pod_eviction::{PodEvictionError, PodEvictor},
     pod_logs::{self, PodLogError, PodLogOptions},
+    pod_session::{self, PodSessionError, PodSessionEvent, PodSessionHandle, PodSessionRequest},
     pod_trivy::{self, PodReportLinks, PodReportLinksError},
     pod_watch::{self, PodWatchError, PodWatchState},
     pods::{self, PodListError, PodSummary},
+    port_forward::{
+        self, PortForwardError, PortForwardHandle, PortForwardRequest, PortForwardState,
+    },
     prometheus_history::{
         self, HistoryRange, PodHistory, PodHistoryError, PodHistoryTarget, ServiceProxySource,
     },
@@ -256,6 +260,26 @@ impl KubeSession {
 
     pub async fn describe_pod(&self, name: &str) -> Result<PodDetails, PodDetailsError> {
         pod_details::describe_with_client(&self.client, name).await
+    }
+
+    pub async fn open_pod_session(
+        &self,
+        request: PodSessionRequest,
+    ) -> Result<(PodSessionHandle, mpsc::Receiver<PodSessionEvent>), PodSessionError> {
+        pod_session::open_with_client(&self.client, request).await
+    }
+
+    pub async fn start_port_forward(
+        &self,
+        request: PortForwardRequest,
+    ) -> Result<
+        (
+            PortForwardHandle,
+            tokio::sync::watch::Receiver<PortForwardState>,
+        ),
+        PortForwardError,
+    > {
+        port_forward::start_with_client(&self.client, request).await
     }
 
     pub async fn describe_gateway_api(
