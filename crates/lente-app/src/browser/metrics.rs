@@ -1,9 +1,8 @@
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::{
-    Selectable,
+    ActiveTheme,
     alert::Alert,
-    button::Button,
     tab::{Tab, TabBar},
     table::TableRow,
 };
@@ -19,8 +18,9 @@ use super::{
     Browser, BrowserView, ResourceKind, config_problem,
     metrics_history::MetricsHistory,
     read_access::ReadAccess,
-    resources::{cell, name_cell, table},
+    resources::{SortableColumn, mono_cell, name_cell, row_button, sortable_table},
     run_on_tokio,
+    table_sort::{TableSort, sort_metrics},
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(15);
@@ -163,10 +163,12 @@ pub(super) fn selector(
 pub(super) fn content(
     kind: MetricsKind,
     query: &str,
+    sort: TableSort,
     result: &Result<Vec<ResourceMetric>, MetricsError>,
     history: &MetricsHistory,
     cx: &Context<Browser>,
 ) -> AnyElement {
+    let theme = cx.theme();
     let samples = match result {
         Ok(samples) => samples,
         Err(error) => {
@@ -175,47 +177,54 @@ pub(super) fn content(
                 .into_any_element();
         }
     };
-    let cpu = px(111.);
-    let memory = px(115.);
+    let cpu = px(120.);
+    let memory = px(128.);
     let timestamp = px(247.);
     let window = px(100.);
     let empty = match kind {
         MetricsKind::Pod => "No pod metrics were reported in this namespace.",
         MetricsKind::Node => "No node metrics were reported in this cluster.",
     };
-    table(
+    let mut visible: Vec<_> = samples
+        .iter()
+        .filter(|sample| sample.name.contains(query))
+        .collect();
+    sort_metrics(&mut visible, sort);
+    sortable_table(
+        ResourceKind::Metrics,
+        sort,
         kind.tab_label(),
         empty,
         samples.is_empty(),
         &[
-            ("CPU (mCPU)", cpu),
-            ("Memory (MiB)", memory),
-            ("Observed (UTC)", timestamp),
-            ("Window", window),
+            SortableColumn::desc("CPU (mCPU)", cpu),
+            SortableColumn::desc("Memory (MiB)", memory),
+            SortableColumn::desc("Observed (UTC)", timestamp),
+            SortableColumn::asc("Window", window),
         ],
-        samples
-            .iter()
-            .filter(|sample| sample.name.contains(query))
-            .map(|sample| {
-                let name = sample.name.clone();
-                TableRow::new()
-                    .child(name_cell(
-                        Button::new(SharedString::from(format!("metrics-history-{name}")))
-                            .label(name.clone())
-                            .accessibility_label(format!("Show metrics history for {name}"))
-                            .w_full()
-                            .min_w_0()
-                            .justify_start()
-                            .selected(history.matches(sample))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_metrics_history(kind, &name, cx);
-                            })),
-                    ))
-                    .child(cell(cpu, millicores(sample.usage.cpu_nanocores)))
-                    .child(cell(memory, mebibytes(sample.usage.memory_bytes)))
-                    .child(cell(timestamp, sample.timestamp.to_string()))
-                    .child(cell(window, sample.window.clone()))
-            }),
+        visible.into_iter().map(|sample| {
+            let name = sample.name.clone();
+            let is_selected = history.matches(sample);
+            TableRow::new()
+                .when(is_selected, |row| row.bg(theme.primary.opacity(0.13)))
+                .child(name_cell(
+                    row_button(
+                        SharedString::from(format!("metrics-history-{name}")),
+                        name.clone(),
+                        format!("Show metrics history for {name}"),
+                        is_selected,
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_metrics_history(kind, &name, cx);
+                    })),
+                ))
+                .child(mono_cell(cpu, millicores(sample.usage.cpu_nanocores)))
+                .child(mono_cell(memory, mebibytes(sample.usage.memory_bytes)))
+                .child(mono_cell(timestamp, sample.timestamp.to_string()))
+                .child(mono_cell(window, sample.window.clone()))
+        }),
+        cx,
     )
 }
 

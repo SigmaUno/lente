@@ -1,4 +1,8 @@
-use gpui_kit::component::{Disableable, StyledExt, alert::Alert, button::Button, table::TableRow};
+use gpui_kit::component::{
+    ActiveTheme, StyledExt,
+    alert::Alert,
+    table::{TableCell, TableRow},
+};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use lente_kube::{
@@ -13,7 +17,7 @@ use lente_kube::{
 use super::{
     Browser, BrowserView,
     deployment_panel::DeploymentTarget,
-    resources::{ResourceKind, cell, name_cell, service_address, table},
+    resources::{ResourceKind, badge, cell, name_cell, row_button, service_address, table},
     service_panel::same_service,
 };
 
@@ -353,13 +357,19 @@ fn section<'a>(
 ) -> Option<AnyElement> {
     let mut members = members.peekable();
     members.peek()?;
-    let kind_width = px(124.);
-    let summary_width = px(235.);
+    let theme = cx.theme();
+    let kind_width = px(136.);
+    let summary_width = px(245.);
     Some(
         div()
+            .p_3()
+            .rounded_lg()
+            .bg(theme.sidebar)
+            .border_1()
+            .border_color(theme.border)
             .flex()
             .flex_col()
-            .gap_1()
+            .gap_2()
             .child(div().font_semibold().child(heading))
             .child(table(
                 "Application members",
@@ -370,26 +380,40 @@ fn section<'a>(
                     let selection = MemberSelection::from_member(member);
                     let (name, kind, summary) = member_fields(member);
                     let can_open = selection.is_some();
+                    let kind_color = match kind {
+                        "Deployment" => theme.primary,
+                        "Service" => theme.info,
+                        "StatefulSet" => theme.warning,
+                        "DaemonSet" => theme.success,
+                        _ => theme.muted_foreground,
+                    };
                     TableRow::new()
                         .child(name_cell(
-                            Button::new(SharedString::from(format!("application-{kind}-{name}")))
-                                .label(name.to_owned())
-                                .accessibility_label(if can_open {
+                            row_button(
+                                SharedString::from(format!("application-{kind}-{name}")),
+                                name.to_owned(),
+                                if can_open {
                                     format!("Open {kind} {name} details")
                                 } else {
                                     format!("{kind} {name} details unavailable without a valid UID")
-                                })
-                                .w_full()
-                                .min_w_0()
-                                .justify_start()
-                                .disabled(!can_open)
-                                .on_click(cx.listener(move |this, _, window, cx| {
+                                },
+                                false,
+                                !can_open,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
                                     if let Some(selection) = &selection {
                                         this.open_application_member(selection, window, cx);
                                     }
-                                })),
+                                },
+                            )),
                         ))
-                        .child(cell(kind_width, kind.into()))
+                        .child(
+                            TableCell::new()
+                                .w(kind_width)
+                                .flex_shrink_0()
+                                .child(badge(kind, kind_color)),
+                        )
                         .child(cell(summary_width, summary))
                 }),
             ))

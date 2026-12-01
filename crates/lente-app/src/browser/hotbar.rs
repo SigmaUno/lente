@@ -1,4 +1,7 @@
-use gpui_kit::component::{Disableable, Selectable, button::Button};
+use gpui_kit::component::{
+    ActiveTheme, Disableable, IconName, Selectable, StyledExt,
+    button::{Button, ButtonVariants},
+};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -37,6 +40,8 @@ impl Browser {
         hotbar: &ContextHotbar,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let theme = cx.theme();
+        let accent = theme.primary;
         let source = self.contexts.entity_id();
         let locked = self.node_actions.drain_scope_locked();
         div()
@@ -44,11 +49,12 @@ impl Browser {
             .role(Role::Group)
             .aria_label("Pinned contexts")
             .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
+            .flex_col()
+            .gap_1p5()
             .child(
                 Button::new("pin-current-context")
+                    .w_full()
+                    .h_7()
                     .label("Pin current context")
                     .disabled(
                         locked
@@ -78,12 +84,45 @@ impl Browser {
                     .w_full()
                     .min_w_0()
                     .flex()
+                    .items_center()
                     .gap_1()
                     .child(
                         Button::new("activate")
+                            .ghost()
                             .flex_1()
                             .min_w_0()
-                            .label(name.clone())
+                            .h_7()
+                            .rounded_md()
+                            .justify_start()
+                            .when(active, |button| {
+                                button
+                                    .bg(accent.opacity(0.15))
+                                    .border_1()
+                                    .border_color(accent.opacity(0.28))
+                                    .text_color(theme.foreground)
+                            })
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(div().size_1p5().flex_shrink_0().rounded_full().bg(
+                                        if active {
+                                            accent
+                                        } else {
+                                            theme.muted_foreground.opacity(0.5)
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .when(active, |text| text.font_medium())
+                                            .child(name.clone()),
+                                    ),
+                            )
                             .tooltip(name.clone())
                             .accessibility_label(if active {
                                 format!("{name}, current context")
@@ -108,7 +147,10 @@ impl Browser {
                     )
                     .child(
                         Button::new("unpin")
-                            .label("Unpin")
+                            .ghost()
+                            .h_7()
+                            .icon(IconName::Close)
+                            .tooltip(format!("Unpin {name}"))
                             .accessibility_label(format!("Unpin context {name}"))
                             .disabled(locked)
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -125,7 +167,13 @@ impl Browser {
                     )
             }))
             .when(hotbar.full(), |bar| {
-                bar.child(format!("{MAX_PINS}-context limit reached"))
+                bar.child(
+                    div()
+                        .px_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("{MAX_PINS}-context limit reached")),
+                )
             })
     }
 }

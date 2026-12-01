@@ -1,5 +1,5 @@
 use gpui_kit::component::{
-    Disableable,
+    ActiveTheme, Disableable,
     alert::Alert,
     button::Button,
     table::{TableCell, TableRow},
@@ -11,7 +11,11 @@ use lente_kube::node_inventory::{NodeInventoryError, NodeReadyState, NodeSummary
 
 use super::{
     Browser,
-    resources::{cell, name_cell, table},
+    resources::{
+        ResourceKind, SortableColumn, badge, cell, mono_cell, name_cell, row_button,
+        sortable_table, status_pill,
+    },
+    table_sort::{TableSort, sort_nodes},
 };
 
 mod actions;
@@ -68,17 +72,19 @@ impl NodeView {
     pub(super) fn render(
         &self,
         query: &str,
+        sort: TableSort,
         actions: &NodeActions,
         requests: &NodeRequests,
         cx: &Context<Browser>,
     ) -> AnyElement {
+        let theme = cx.theme();
         match self {
             Self::Error(error) => Alert::error("node-list-error", error.to_string())
                 .title(error_title(error))
                 .into_any_element(),
             Self::Rows(nodes) => {
-                let ready = px(92.);
-                let scheduling = px(124.);
+                let ready = px(112.);
+                let scheduling = px(136.);
                 let kubelet = px(136.);
                 let os = px(90.);
                 let arch = px(112.);
@@ -100,126 +106,145 @@ impl NodeView {
                     zone_title,
                     pool_title,
                 ] = COLUMNS;
-                table(
+                let mut visible: Vec<_> = nodes
+                    .iter()
+                    .filter(|node| matches_node(node, query))
+                    .collect();
+                sort_nodes(&mut visible, sort);
+                sortable_table(
+                    ResourceKind::Nodes,
+                    sort,
                     "Nodes at cluster scope",
                     "No nodes in this cluster.",
                     nodes.is_empty(),
                     &[
-                        (readiness, ready),
-                        (scheduling_title, scheduling),
-                        ("Actions", action),
-                        (kubelet_title, kubelet),
-                        (os_title, os),
-                        (arch_title, arch),
-                        (region_title, region),
-                        (zone_title, zone),
-                        (pool_title, pool),
+                        SortableColumn::asc(readiness, ready),
+                        SortableColumn::asc(scheduling_title, scheduling),
+                        SortableColumn::fixed("Actions", action),
+                        SortableColumn::asc(kubelet_title, kubelet),
+                        SortableColumn::asc(os_title, os),
+                        SortableColumn::asc(arch_title, arch),
+                        SortableColumn::asc(region_title, region),
+                        SortableColumn::asc(zone_title, zone),
+                        SortableColumn::asc(pool_title, pool),
                     ],
-                    nodes
-                        .iter()
-                        .filter(|node| matches_node(node, query))
-                        .map(|node| {
-                            let target = Target::from_row(node);
-                            let drain_target = target.clone();
-                            let disabled = locked || target.is_none();
-                            let label = if node.schedulable {
-                                "Preview cordon"
-                            } else {
-                                "Preview uncordon"
-                            };
-                            let [
-                                name,
-                                ready_value,
-                                scheduling_value,
-                                kubelet_value,
-                                os_value,
-                                arch_value,
-                                region_value,
-                                zone_value,
-                                pool_value,
-                            ] = row_values(node, "—");
-                            let name_target = (node.name.clone(), node.uid.clone());
-                            TableRow::new()
-                                .child(name_cell(
-                                    Button::new(SharedString::from(format!(
-                                        "node-requests-{name}"
-                                    )))
-                                    .label(name.to_owned())
-                                    .accessibility_label(format!(
-                                        "View resource requests for Node {name}"
-                                    ))
-                                    .w_full()
-                                    .min_w_0()
-                                    .justify_start()
-                                    .disabled(disabled)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                    visible.into_iter().map(|node| {
+                        let target = Target::from_row(node);
+                        let drain_target = target.clone();
+                        let disabled = locked || target.is_none();
+                        let label = if node.schedulable {
+                            "Preview cordon"
+                        } else {
+                            "Preview uncordon"
+                        };
+                        let ready_color = match node.ready {
+                            NodeReadyState::Ready => theme.success,
+                            NodeReadyState::NotReady => theme.danger,
+                            NodeReadyState::Unknown => theme.muted_foreground,
+                        };
+                        let sched_color = if node.schedulable {
+                            theme.primary
+                        } else {
+                            theme.warning
+                        };
+                        let [
+                            name,
+                            ready_value,
+                            scheduling_value,
+                            kubelet_value,
+                            os_value,
+                            arch_value,
+                            region_value,
+                            zone_value,
+                            pool_value,
+                        ] = row_values(node, "—");
+                        let name_target = (node.name.clone(), node.uid.clone());
+                        TableRow::new()
+                            .child(name_cell(
+                                row_button(
+                                    SharedString::from(format!("node-requests-{name}")),
+                                    name.to_owned(),
+                                    format!("View resource requests for Node {name}"),
+                                    false,
+                                    disabled,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         this.open_node_requests(
                                             requests_revision,
                                             &name_target.0,
                                             &name_target.1,
                                             cx,
                                         );
-                                    })),
-                                ))
-                                .child(cell(ready, ready_value.into()))
-                                .child(cell(scheduling, scheduling_value.into()))
-                                .child(
-                                    TableCell::new().w(action).flex_shrink_0().child(
-                                        gpui_kit::div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                Button::new(SharedString::from(format!(
-                                                    "preview-node-scheduling-{}",
-                                                    node.name
-                                                )))
-                                                .label(label)
-                                                .accessibility_label(format!(
-                                                    "{label} for {}",
-                                                    node.name
-                                                ))
-                                                .disabled(disabled)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(target) = &target {
-                                                        this.preview_node(
-                                                            revision,
-                                                            target.clone(),
-                                                            cx,
-                                                        );
-                                                    }
-                                                })),
-                                            )
-                                            .child(
-                                                Button::new(SharedString::from(format!(
-                                                    "preview-node-drain-{}",
-                                                    node.name
-                                                )))
-                                                .label("Preview drain")
-                                                .accessibility_label(format!(
-                                                    "Preview drain for {}",
-                                                    node.name
-                                                ))
-                                                .disabled(disabled)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(target) = &drain_target {
-                                                        this.preview_node_drain(
-                                                            revision,
-                                                            target.clone(),
-                                                            cx,
-                                                        );
-                                                    }
-                                                })),
-                                            ),
-                                    ),
-                                )
-                                .child(cell(kubelet, kubelet_value.into()))
-                                .child(cell(os, os_value.into()))
-                                .child(cell(arch, arch_value.into()))
-                                .child(cell(region, region_value.into()))
-                                .child(cell(zone, zone_value.into()))
-                                .child(cell(pool, pool_value.into()))
-                        }),
+                                    },
+                                )),
+                            ))
+                            .child(
+                                TableCell::new()
+                                    .w(ready)
+                                    .flex_shrink_0()
+                                    .child(status_pill(ready_value, ready_color)),
+                            )
+                            .child(
+                                TableCell::new()
+                                    .w(scheduling)
+                                    .flex_shrink_0()
+                                    .child(badge(scheduling_value, sched_color)),
+                            )
+                            .child(
+                                TableCell::new().w(action).flex_shrink_0().child(
+                                    gpui_kit::div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "preview-node-scheduling-{}",
+                                                node.name
+                                            )))
+                                            .label(label)
+                                            .accessibility_label(format!(
+                                                "{label} for {}",
+                                                node.name
+                                            ))
+                                            .disabled(disabled)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(target) = &target {
+                                                    this.preview_node(revision, target.clone(), cx);
+                                                }
+                                            })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "preview-node-drain-{}",
+                                                node.name
+                                            )))
+                                            .label("Preview drain")
+                                            .accessibility_label(format!(
+                                                "Preview drain for {}",
+                                                node.name
+                                            ))
+                                            .disabled(disabled)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(target) = &drain_target {
+                                                    this.preview_node_drain(
+                                                        revision,
+                                                        target.clone(),
+                                                        cx,
+                                                    );
+                                                }
+                                            })),
+                                        ),
+                                ),
+                            )
+                            .child(mono_cell(kubelet, kubelet_value.into()))
+                            .child(cell(os, os_value.into()))
+                            .child(mono_cell(arch, arch_value.into()))
+                            .child(cell(region, region_value.into()))
+                            .child(cell(zone, zone_value.into()))
+                            .child(cell(pool, pool_value.into()))
+                    }),
+                    cx,
                 )
             }
         }

@@ -74,20 +74,41 @@ impl Browser {
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_2p5()
                             .mb_3()
                             .child(
                                 div()
-                                    .size_6()
-                                    .rounded_md()
+                                    .size_7()
+                                    .rounded_lg()
                                     .bg(accent.opacity(0.16))
+                                    .border_1()
+                                    .border_color(accent.opacity(0.32))
                                     .text_color(accent)
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .child(IconName::Network),
                             )
-                            .child(div().text_base().font_semibold().child("Lente")),
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_semibold()
+                                            .line_height(px(18.))
+                                            .child("Lente"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .truncate()
+                                            .child("Kubernetes workbench"),
+                                    ),
+                            ),
                     )
                     .child(
                         Select::new(&self.contexts)
@@ -126,12 +147,17 @@ impl Browser {
                                 Button::new(("resource-navigation", kind as usize))
                                     .ghost()
                                     .w_full()
-                                    .h_7()
+                                    .h_8()
+                                    .rounded_md()
                                     .selected(active)
                                     .disabled(no_context || scope_locked)
                                     .accessibility_label(kind.label())
                                     .when(active, |button| {
-                                        button.bg(accent.opacity(0.15)).text_color(theme.foreground)
+                                        button
+                                            .bg(accent.opacity(0.15))
+                                            .border_1()
+                                            .border_color(accent.opacity(0.28))
+                                            .text_color(theme.foreground)
                                     })
                                     .child(
                                         div()
@@ -139,6 +165,9 @@ impl Browser {
                                             .flex()
                                             .items_center()
                                             .gap_2()
+                                            .child(div().w(px(3.)).h_4().rounded_full().bg(
+                                                if active { accent } else { transparent_black() },
+                                            ))
                                             .child(
                                                 div()
                                                     .flex()
@@ -149,7 +178,12 @@ impl Browser {
                                                     })
                                                     .child(icon),
                                             )
-                                            .child(kind.label()),
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .when(active, |label| label.font_medium())
+                                                    .child(kind.label()),
+                                            ),
                                     )
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.show_kind(kind, window, cx);
@@ -188,6 +222,11 @@ impl Browser {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
+        let dot_color = if no_context {
+            theme.muted_foreground
+        } else {
+            theme.success
+        };
         div()
             .flex_shrink_0()
             .flex()
@@ -200,13 +239,31 @@ impl Browser {
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(144.))
+                    .min_w(px(160.))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
                     .child(
                         div()
-                            .truncate()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(self.context.clone().unwrap_or_else(|| "Kubernetes".into())),
+                            .child(
+                                div()
+                                    .size_1p5()
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(dot_color),
+                            )
+                            .child(
+                                div().truncate().child(
+                                    self.context
+                                        .clone()
+                                        .unwrap_or_else(|| "No active context".into()),
+                                ),
+                            ),
                     )
                     .child(div().text_xl().font_semibold().child(self.kind.label())),
             )
@@ -217,8 +274,14 @@ impl Browser {
                     .gap_2()
                     .child(
                         div()
-                            .w(px(150.))
-                            .child(div().text_xs().mb_1().child("Namespace override"))
+                            .w(px(164.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .mb_1()
+                                    .child("Namespace override"),
+                            )
                             .child(
                                 Input::new(&self.namespace_input)
                                     .aria_label("Namespace override")

@@ -1,6 +1,11 @@
 use std::{cmp::Reverse, collections::BTreeMap};
 
-use gpui_kit::component::{Selectable, StyledExt, alert::Alert, button::Button, table::TableRow};
+use gpui_kit::component::{
+    ActiveTheme, Selectable, StyledExt,
+    alert::Alert,
+    button::Button,
+    table::{TableCell, TableRow},
+};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 pub(super) use lente_kube::helm_inventory::list_helm_revisions;
@@ -8,7 +13,10 @@ use lente_kube::{helm_inventory::HelmReleaseRevision, secret_metadata::SecretMet
 
 use super::{
     Browser, BrowserView,
-    resources::{cell, name_cell, table},
+    resources::{
+        ResourceKind, SortableColumn, mono_cell, name_cell, row_button, sortable_table, status_pill,
+    },
+    table_sort::{TableSort, sort_helm},
 };
 
 pub(super) enum HelmView {
@@ -56,7 +64,13 @@ impl From<Result<Vec<HelmReleaseRevision>, SecretMetadataError>> for HelmView {
 }
 
 impl HelmView {
-    pub(super) fn render(&self, query: &str, snapshot: u64, cx: &Context<Browser>) -> AnyElement {
+    pub(super) fn render(
+        &self,
+        query: &str,
+        sort: TableSort,
+        snapshot: u64,
+        cx: &Context<Browser>,
+    ) -> AnyElement {
         match self {
             Self::Empty => Alert::info("helm-empty", "No Helm releases found in this namespace.")
                 .into_any_element(),
@@ -81,7 +95,7 @@ impl HelmView {
             Self::Error(error) => Alert::error("helm-error", error.to_string())
                 .title("Could not load Helm releases")
                 .into_any_element(),
-            Self::Rows(rows) => rows.render(query, snapshot, cx),
+            Self::Rows(rows) => rows.render(query, sort, snapshot, cx),
         }
     }
 }
@@ -102,52 +116,72 @@ impl HelmRows {
             };
     }
 
-    fn render(&self, query: &str, snapshot: u64, cx: &Context<Browser>) -> AnyElement {
+    fn render(
+        &self,
+        query: &str,
+        sort: TableSort,
+        snapshot: u64,
+        cx: &Context<Browser>,
+    ) -> AnyElement {
         if let Some((name, revision)) = &self.selected {
             return self.history(name, *revision, snapshot, cx);
         }
-        let version_width = px(140.);
-        let status_width = px(155.);
-        table(
+        let theme = cx.theme();
+        let version_width = px(180.);
+        let status_width = px(160.);
+        let mut visible: Vec<_> = self
+            .releases
+            .iter()
+            .filter(|(name, _)| name.contains(query))
+            .map(|(name, history)| (name, &history[0]))
+            .collect();
+        sort_helm(&mut visible, sort);
+        sortable_table(
+            ResourceKind::Helm,
+            sort,
             "Helm releases in the selected namespace",
             "No Helm releases found in this namespace.",
             self.releases.is_empty(),
             &[
-                ("Latest observed revision", version_width),
-                ("Status", status_width),
+                SortableColumn::desc("Latest observed revision", version_width),
+                SortableColumn::asc("Status", status_width),
             ],
-            self.releases
-                .iter()
-                .filter(|(name, _)| name.contains(query))
-                .map(|(name, history)| {
-                    let latest = &history[0];
-                    TableRow::new()
-                        .child(name_cell(
-                            Button::new(SharedString::from(format!("helm-release-{name}")))
-                                .label(name.clone())
-                                .accessibility_label(format!(
-                                    "View {name} history, latest observed revision {}, {}",
-                                    latest.revision, latest.status,
-                                ))
-                                .w_full()
-                                .min_w_0()
-                                .justify_start()
-                                .on_click(cx.listener({
-                                    let name = name.clone();
-                                    let revision = latest.revision;
-                                    move |this, _, window, cx| {
-                                        this.select_helm(
-                                            snapshot,
-                                            Some((&name, revision)),
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                })),
-                        ))
-                        .child(cell(version_width, latest.revision.to_string()))
-                        .child(cell(status_width, latest.status.into()))
-                }),
+            visible.into_iter().map(|(name, latest)| {
+                let status_color = match latest.status {
+                    "deployed" => theme.success,
+                    "failed" => theme.danger,
+                    "superseded" | "uninstalled" => theme.muted_foreground,
+                    _ => theme.warning,
+                };
+                TableRow::new()
+                    .child(name_cell(
+                        row_button(
+                            SharedString::from(format!("helm-release-{name}")),
+                            name.clone(),
+                            format!(
+                                "View {name} history, latest observed revision {}, {}",
+                                latest.revision, latest.status,
+                            ),
+                            false,
+                            false,
+                        )
+                        .on_click(cx.listener({
+                            let name = name.clone();
+                            let revision = latest.revision;
+                            move |this, _, window, cx| {
+                                this.select_helm(snapshot, Some((&name, revision)), window, cx);
+                            }
+                        })),
+                    ))
+                    .child(mono_cell(version_width, latest.revision.to_string()))
+                    .child(
+                        TableCell::new()
+                            .w(status_width)
+                            .flex_shrink_0()
+                            .child(status_pill(latest.status, status_color)),
+                    )
+            }),
+            cx,
         )
     }
 

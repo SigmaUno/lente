@@ -59,6 +59,7 @@ mod resources;
 mod secret_view;
 mod service_panel;
 mod support_diagnostics;
+mod table_sort;
 pub(crate) use command_palette::init_keybindings;
 use command_palette::{BROWSER_CONTEXT, DialogLayer, OpenCommandPalette};
 use config_update::ConfigUpdate;
@@ -79,9 +80,10 @@ use node_view::{NodeActions, NodeRequests, NodeView};
 use pod_panel::{PodDeleteEvent, PodPanel, PodTarget};
 use preferences::Preferences;
 use read_access::ReadAccess;
-use resources::{EventScope, ResourceKind, Resources, search_query};
+use resources::{EventScope, ResourceKind, Resources, search_query, status_pill};
 use secret_view::SecretView;
 use service_panel::{ServicePanel, same_service};
+use table_sort::{SortDirection, TableSort};
 
 const NAMESPACE_ERROR: &str =
     "Use up to 63 lowercase letters, digits, or hyphens. Start and end with a letter or digit.";
@@ -213,6 +215,7 @@ pub(crate) struct Browser {
     effective_namespace: Option<String>,
     invalid_namespace: bool,
     kind: ResourceKind,
+    table_sorts: HashMap<ResourceKind, TableSort>,
     event_scope: EventScope,
     events_refresh: EventsRefresh,
     metrics_kind: MetricsKind,
@@ -241,6 +244,25 @@ pub(crate) struct Browser {
 impl Browser {
     pub(crate) fn can_close(&self, cx: &App) -> bool {
         !self.mutation_scope_locked(cx)
+    }
+
+    fn table_sort(&self, kind: ResourceKind) -> TableSort {
+        self.table_sorts
+            .get(&kind)
+            .copied()
+            .unwrap_or_else(|| TableSort::default_for(kind))
+    }
+
+    fn toggle_table_sort(
+        &mut self,
+        kind: ResourceKind,
+        column: usize,
+        default_direction: SortDirection,
+        cx: &mut Context<Self>,
+    ) {
+        let next = self.table_sort(kind).toggle(column, default_direction);
+        self.table_sorts.insert(kind, next);
+        cx.notify();
     }
 
     fn pod_delete_locked(&self, cx: &App) -> bool {
@@ -287,6 +309,7 @@ impl Browser {
             effective_namespace: None,
             invalid_namespace: false,
             kind: ResourceKind::Overview,
+            table_sorts: HashMap::new(),
             event_scope: EventScope::default(),
             events_refresh: EventsRefresh::default(),
             metrics_kind: MetricsKind::default(),
@@ -426,6 +449,7 @@ impl Browser {
     }
 
     fn clear_scope_data(&mut self) {
+        self.table_sorts.clear();
         self.event_scope = EventScope::default();
         self.credentials.clear();
         self.metrics_history = MetricsHistory::default();
@@ -1372,7 +1396,14 @@ impl Render for Browser {
             ),
             BrowserView::Metrics(result) => {
                 let query = search_query(&self.search_input.read(cx).value());
-                metrics::content(self.metrics_kind, &query, result, &self.metrics_history, cx)
+                metrics::content(
+                    self.metrics_kind,
+                    &query,
+                    self.table_sort(ResourceKind::Metrics),
+                    result,
+                    &self.metrics_history,
+                    cx,
+                )
             }
             BrowserView::Applications(grouping) => {
                 let query = search_query(&self.search_input.read(cx).value());
@@ -1384,6 +1415,7 @@ impl Render for Browser {
                 resources.render(
                     &query,
                     namespace,
+                    self.table_sort(self.kind),
                     self.pod.as_ref(),
                     deployment_name,
                     service,
@@ -1392,15 +1424,26 @@ impl Render for Browser {
             }
             BrowserView::Helm(view) => {
                 let query = search_query(&self.search_input.read(cx).value());
-                view.render(&query, self.resource_revision, cx)
+                view.render(
+                    &query,
+                    self.table_sort(ResourceKind::Helm),
+                    self.resource_revision,
+                    cx,
+                )
             }
             BrowserView::Secrets(view) => {
                 let query = search_query(&self.search_input.read(cx).value());
-                view.render(&query)
+                view.render(&query, self.table_sort(ResourceKind::Secrets), cx)
             }
             BrowserView::Nodes(view) => {
                 let query = search_query(&self.search_input.read(cx).value());
-                view.render(&query, &self.node_actions, &self.node_requests, cx)
+                view.render(
+                    &query,
+                    self.table_sort(ResourceKind::Nodes),
+                    &self.node_actions,
+                    &self.node_requests,
+                    cx,
+                )
             }
             BrowserView::ResourceError(error) => {
                 let mut detail = error.to_string();
@@ -1524,31 +1567,40 @@ impl Render for Browser {
                                 .justify_between()
                                 .gap_2()
                                 .flex_shrink_0()
-                                .when(show_pod_inspector, |header| {
-                                    header
-                                        .p_2()
-                                        .rounded_md()
-                                        .bg(theme.sidebar)
-                                        .border_1()
-                                        .border_color(theme.sidebar_border)
-                                })
+                                .px_3()
+                                .py_2()
+                                .rounded_lg()
+                                .bg(theme.sidebar)
+                                .border_1()
+                                .border_color(theme.sidebar_border)
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .when(show_pod_inspector, |title| {
-                                            title.child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child("Pod"),
-                                            )
-                                        })
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(if closing_node.is_some() {
+                                                    "Node maintenance"
+                                                } else if closing_requests.is_some() {
+                                                    "Node requests"
+                                                } else if closing_pod {
+                                                    "Pod"
+                                                } else if closing_service {
+                                                    "Service"
+                                                } else if closing_workload {
+                                                    "Workload"
+                                                } else {
+                                                    "Deployment"
+                                                }),
+                                        )
                                         .child(div().truncate().font_semibold().child(name))
                                         .when(selected_pod_missing, |title| {
                                             title.child(
                                                 div()
-                                                    .text_color(theme.muted_foreground)
+                                                    .text_xs()
+                                                    .text_color(theme.warning)
                                                     .child("Missing from latest pod snapshot"),
                                             )
                                         }),
@@ -1687,11 +1739,20 @@ impl Render for Browser {
                         },
                     )
                     .when_some(watch, |bar, watch| {
+                        let watch_color = if watch.stopped() {
+                            theme.danger
+                        } else if watch.label().eq_ignore_ascii_case("Live") {
+                            theme.success
+                        } else if watch.message().is_some() {
+                            theme.warning
+                        } else {
+                            theme.muted_foreground
+                        };
                         bar.child(
                             div()
                                 .id("pod-watch-status")
                                 .role(Role::Status)
-                                .child(watch.label())
+                                .child(status_pill(watch.label(), watch_color))
                                 .when_some(watch.message(), |status, message| {
                                     status
                                         .aria_label(format!("{}. {message}", watch.label()))
@@ -1713,6 +1774,7 @@ impl Render for Browser {
                     )
                     .child(
                         Button::new("refresh-resources")
+                            .icon(IconName::RotateCw)
                             .label(if watch.is_some() {
                                 "Restart watch"
                             } else if self.kind == ResourceKind::Generic {

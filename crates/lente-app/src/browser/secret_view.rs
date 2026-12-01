@@ -1,10 +1,14 @@
 use gpui_kit::component::{alert::Alert, table::TableRow};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, px};
+use gpui_kit::{AnyElement, Context, div, px};
 pub(super) use lente_kube::secret_metadata::list_secret_metadata;
 use lente_kube::secret_metadata::{SecretMetadata, SecretMetadataError};
 
-use super::resources::{cell, name_cell, table};
+use super::{
+    Browser,
+    resources::{ResourceKind, SortableColumn, cell, mono_cell, name_cell, sortable_table},
+    table_sort::{TableSort, sort_secrets},
+};
 
 pub(super) enum SecretView {
     Empty,
@@ -44,7 +48,7 @@ impl From<Result<Vec<SecretMetadata>, SecretMetadataError>> for SecretView {
 }
 
 impl SecretView {
-    pub(super) fn render(&self, query: &str) -> AnyElement {
+    pub(super) fn render(&self, query: &str, sort: TableSort, cx: &Context<Browser>) -> AnyElement {
         match self {
             Self::Empty => {
                 Alert::info("secret-empty", "No Secrets in this namespace.").into_any_element()
@@ -67,20 +71,30 @@ impl SecretView {
             Self::Rows(items) => {
                 let namespace = px(150.);
                 let created = px(210.);
-                table(
+                let mut visible: Vec<_> = items
+                    .iter()
+                    .filter(|item| item.name.contains(query))
+                    .collect();
+                sort_secrets(&mut visible, sort, |item| {
+                    (&item.name, &item.namespace, &item.created)
+                });
+                sortable_table(
+                    ResourceKind::Secrets,
+                    sort,
                     "Secret metadata in the selected namespace",
                     "No Secrets in this namespace.",
                     false,
-                    &[("Namespace", namespace), ("Created (UTC)", created)],
-                    items
-                        .iter()
-                        .filter(|item| item.name.contains(query))
-                        .map(|item| {
-                            TableRow::new()
-                                .child(name_cell(item.name.clone()))
-                                .child(cell(namespace, item.namespace.clone()))
-                                .child(cell(created, item.created.clone()))
-                        }),
+                    &[
+                        SortableColumn::asc("Namespace", namespace),
+                        SortableColumn::desc("Created (UTC)", created),
+                    ],
+                    visible.into_iter().map(|item| {
+                        TableRow::new()
+                            .child(name_cell(div().truncate().child(item.name.clone())))
+                            .child(cell(namespace, item.namespace.clone()))
+                            .child(mono_cell(created, item.created.clone()))
+                    }),
+                    cx,
                 )
             }
         }

@@ -16,8 +16,12 @@ use super::{
     metrics::{MetricsKind, mebibytes, millicores},
     node_view::{self, NodeView},
     resources::{
-        EventScope, Resources, event_matches, event_reason, search_query, service_address,
-        service_ports,
+        EventScope, ResourceKind, Resources, event_matches, event_reason, search_query,
+        service_address, service_ports,
+    },
+    table_sort::{
+        TableSort, sort_deployments, sort_events, sort_metrics, sort_namespaces, sort_nodes,
+        sort_pods, sort_services,
     },
 };
 
@@ -84,16 +88,25 @@ impl Browser {
         };
         let filter = search_query(&self.search_input.read(cx).value());
         let namespace = self.effective_namespace.as_deref();
+        let sort = self.table_sort(self.kind);
         let snapshot = match &self.view {
             BrowserView::Ready(resources) => {
-                Snapshot::from_resources(resources, context, namespace, filter)
+                Snapshot::from_resources_sorted(resources, context, namespace, filter, Some(sort))
             }
-            BrowserView::Metrics(Ok(samples)) => {
-                Snapshot::from_metrics(self.metrics_kind, samples, context, namespace, filter)
-            }
-            BrowserView::Nodes(NodeView::Rows(nodes)) => {
-                Some(Snapshot::from_nodes(nodes, context, filter))
-            }
+            BrowserView::Metrics(Ok(samples)) => Snapshot::from_metrics_sorted(
+                self.metrics_kind,
+                samples,
+                context,
+                namespace,
+                filter,
+                Some(sort),
+            ),
+            BrowserView::Nodes(NodeView::Rows(nodes)) => Some(Snapshot::from_nodes_sorted(
+                nodes,
+                context,
+                filter,
+                Some(sort),
+            )),
             BrowserView::Applications(grouping) => {
                 Snapshot::from_applications(grouping, context, namespace, filter)
             }
@@ -131,95 +144,148 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    #[cfg(test)]
     fn from_resources(
         resources: &Resources,
         context: &str,
         namespace: Option<&str>,
         filter: String,
     ) -> Option<Self> {
+        Self::from_resources_sorted(resources, context, namespace, filter, None)
+    }
+
+    fn from_resources_sorted(
+        resources: &Resources,
+        context: &str,
+        namespace: Option<&str>,
+        filter: String,
+        sort: Option<TableSort>,
+    ) -> Option<Self> {
         let (kind, namespace, columns, rows): (_, _, &'static [&'static str], _) = match resources {
-            Resources::Pods(watch) => (
-                "Pods",
-                Some(namespace?),
-                &["Name", "Status", "Restarts"],
-                watch
+            Resources::Pods(watch) => {
+                let mut visible: Vec<_> = watch
                     .snapshot()?
                     .iter()
                     .filter(|pod| pod.name.contains(&filter))
-                    .map(|pod| {
-                        vec![
-                            pod.name.clone(),
-                            pod.status.clone(),
-                            pod.restarts.to_string(),
-                        ]
-                    })
-                    .collect(),
-            ),
-            Resources::Deployments(items) => (
-                "Deployments",
-                Some(namespace?),
-                &["Name", "Desired", "Ready", "Available"],
-                items
+                    .collect();
+                if let Some(sort) = sort {
+                    sort_pods(&mut visible, sort);
+                }
+                (
+                    "Pods",
+                    Some(namespace?),
+                    &["Name", "Status", "Restarts"],
+                    visible
+                        .into_iter()
+                        .map(|pod| {
+                            vec![
+                                pod.name.clone(),
+                                pod.status.clone(),
+                                pod.restarts.to_string(),
+                            ]
+                        })
+                        .collect(),
+                )
+            }
+            Resources::Deployments(items) => {
+                let mut visible: Vec<_> = items
                     .iter()
                     .filter(|item| item.name.contains(&filter))
-                    .map(|item| {
-                        vec![
-                            item.name.clone(),
-                            item.desired_replicas.to_string(),
-                            item.ready_replicas.to_string(),
-                            item.available_replicas.to_string(),
-                        ]
-                    })
-                    .collect(),
-            ),
-            Resources::Services(items) => (
-                "Services",
-                Some(namespace?),
-                &["Name", "Type", "Address", "Ports"],
-                items
+                    .collect();
+                if let Some(sort) = sort {
+                    sort_deployments(&mut visible, sort);
+                }
+                (
+                    "Deployments",
+                    Some(namespace?),
+                    &["Name", "Desired", "Ready", "Available"],
+                    visible
+                        .into_iter()
+                        .map(|item| {
+                            vec![
+                                item.name.clone(),
+                                item.desired_replicas.to_string(),
+                                item.ready_replicas.to_string(),
+                                item.available_replicas.to_string(),
+                            ]
+                        })
+                        .collect(),
+                )
+            }
+            Resources::Services(items) => {
+                let mut visible: Vec<_> = items
                     .iter()
                     .filter(|item| item.name.contains(&filter))
-                    .map(|item| {
-                        vec![
-                            item.name.clone(),
-                            item.service_type.clone(),
-                            service_address(item).into(),
-                            service_ports(&item.ports),
-                        ]
-                    })
-                    .collect(),
-            ),
-            Resources::Namespaces(items) => (
-                "Namespaces",
-                None,
-                &["Name", "Phase"],
-                items
+                    .collect();
+                if let Some(sort) = sort {
+                    sort_services(&mut visible, sort);
+                }
+                (
+                    "Services",
+                    Some(namespace?),
+                    &["Name", "Type", "Address", "Ports"],
+                    visible
+                        .into_iter()
+                        .map(|item| {
+                            vec![
+                                item.name.clone(),
+                                item.service_type.clone(),
+                                service_address(item).into(),
+                                service_ports(&item.ports),
+                            ]
+                        })
+                        .collect(),
+                )
+            }
+            Resources::Namespaces(items) => {
+                let mut visible: Vec<_> = items
                     .iter()
                     .filter(|item| item.name.contains(&filter))
-                    .map(|item| vec![item.name.clone(), item.phase.clone()])
-                    .collect(),
-            ),
-            Resources::Events(scope, items) => (
-                "Events",
-                match scope {
-                    EventScope::ActiveNamespace => Some(namespace?),
-                    EventScope::AllNamespaces => None,
-                },
-                &["Name", "Event namespace", "Reason", "Object", "Time"],
-                items
+                    .collect();
+                if let Some(sort) = sort {
+                    sort_namespaces(&mut visible, sort);
+                }
+                (
+                    "Namespaces",
+                    None,
+                    &["Name", "Phase"],
+                    visible
+                        .into_iter()
+                        .map(|item| vec![item.name.clone(), item.phase.clone()])
+                        .collect(),
+                )
+            }
+            Resources::Events(scope, items) => {
+                let mut visible: Vec<_> = items
                     .iter()
                     .filter(|item| event_matches(item, &filter))
-                    .map(|item| {
-                        vec![
-                            item.name.clone(),
-                            item.namespace.clone(),
-                            event_reason(item),
-                            format!("{} {}", item.object_kind, item.object_name),
-                            item.time.clone(),
-                        ]
-                    })
-                    .collect(),
-            ),
+                    .collect();
+                if let Some(sort) = sort
+                    && sort != TableSort::default_for(ResourceKind::Events)
+                {
+                    sort_events(&mut visible, sort);
+                }
+                (
+                    "Events",
+                    match scope {
+                        EventScope::ActiveNamespace => Some(namespace?),
+                        EventScope::AllNamespaces => None,
+                    },
+                    &["Name", "Event namespace", "Reason", "Object", "Time"],
+                    visible
+                        .into_iter()
+                        .map(|item| {
+                            vec![
+                                item.name.clone(),
+                                item.namespace.clone(),
+                                event_reason(item),
+                                format!("{} {}", item.object_kind, item.object_name),
+                                item.time.clone(),
+                            ]
+                        })
+                        .collect(),
+                )
+            }
         };
         Some(Self {
             context: context.into(),
@@ -272,10 +338,26 @@ impl Snapshot {
         })
     }
 
+    #[cfg(test)]
     fn from_nodes(nodes: &[NodeSummary], context: &str, filter: String) -> Self {
-        let rows = nodes
+        Self::from_nodes_sorted(nodes, context, filter, None)
+    }
+
+    fn from_nodes_sorted(
+        nodes: &[NodeSummary],
+        context: &str,
+        filter: String,
+        sort: Option<TableSort>,
+    ) -> Self {
+        let mut visible: Vec<_> = nodes
             .iter()
             .filter(|node| node_view::matches_node(node, &filter))
+            .collect();
+        if let Some(sort) = sort {
+            sort_nodes(&mut visible, sort);
+        }
+        let rows = visible
+            .into_iter()
             .map(|node| node_view::row_values(node, "").map(str::to_owned).into())
             .collect();
         Self {
@@ -288,6 +370,7 @@ impl Snapshot {
         }
     }
 
+    #[cfg(test)]
     fn from_metrics(
         kind: MetricsKind,
         samples: &[ResourceMetric],
@@ -295,13 +378,30 @@ impl Snapshot {
         namespace: Option<&str>,
         filter: String,
     ) -> Option<Self> {
+        Self::from_metrics_sorted(kind, samples, context, namespace, filter, None)
+    }
+
+    fn from_metrics_sorted(
+        kind: MetricsKind,
+        samples: &[ResourceMetric],
+        context: &str,
+        namespace: Option<&str>,
+        filter: String,
+        sort: Option<TableSort>,
+    ) -> Option<Self> {
         let (kind, namespace) = match kind {
             MetricsKind::Pod => ("Pod metrics", Some(namespace?.to_owned())),
             MetricsKind::Node => ("Node metrics", None),
         };
-        let rows = samples
+        let mut visible: Vec<_> = samples
             .iter()
             .filter(|sample| sample.name.contains(&filter))
+            .collect();
+        if let Some(sort) = sort {
+            sort_metrics(&mut visible, sort);
+        }
+        let rows = visible
+            .into_iter()
             .map(|sample| {
                 vec![
                     sample.name.clone(),
@@ -853,5 +953,36 @@ mod tests {
             }
         }
         assert!(fixture_snapshot().write(FailsOnFlush).is_err());
+    }
+
+    #[test]
+    fn exports_rows_in_active_table_sort_order() {
+        use super::super::table_sort::{SortDirection, TableSort};
+        let deployments = Resources::Deployments(vec![
+            DeploymentSummary {
+                name: "alpha".into(),
+                namespace: "team".into(),
+                desired_replicas: 1,
+                ready_replicas: 1,
+                available_replicas: 1,
+            },
+            DeploymentSummary {
+                name: "zeta".into(),
+                namespace: "team".into(),
+                desired_replicas: 5,
+                ready_replicas: 5,
+                available_replicas: 5,
+            },
+        ]);
+        let snapshot = Snapshot::from_resources_sorted(
+            &deployments,
+            "ctx",
+            Some("team"),
+            String::new(),
+            Some(TableSort::new(1, SortDirection::Descending)),
+        )
+        .unwrap();
+        assert_eq!(snapshot.rows[0][0], "zeta");
+        assert_eq!(snapshot.rows[1][0], "alpha");
     }
 }

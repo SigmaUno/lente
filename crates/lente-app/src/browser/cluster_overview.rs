@@ -408,8 +408,20 @@ where
             div()
                 .flex()
                 .items_center()
-                .gap_2()
-                .child(div().flex().text_color(theme.primary).child(icon))
+                .gap_2p5()
+                .child(
+                    div()
+                        .size_8()
+                        .rounded_md()
+                        .bg(theme.primary.opacity(0.14))
+                        .border_1()
+                        .border_color(theme.primary.opacity(0.24))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(theme.primary)
+                        .child(icon),
+                )
                 .child(
                     div()
                         .min_w_0()
