@@ -431,6 +431,70 @@ impl PodPanel {
         }
     }
 
+    pub(super) fn dock_terminal(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+        self.session_view(window, cx)
+    }
+
+    pub(super) fn dock_ai(&self, cx: &Context<Self>) -> AnyElement {
+        if self.evidence.is_open() {
+            return self.evidence_view(cx);
+        }
+        let tokens = crate::ui::SurfaceTokens::from_app(cx);
+        let ready =
+            matches!(&self.details, Details::Ready { uid, .. } if self.evidence.permits(uid));
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(460.))
+                    .p_5()
+                    .rounded_lg()
+                    .bg(tokens.pane)
+                    .border_1()
+                    .border_color(tokens.hairline)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_3()
+                    .child(crate::ui::meta_chip("LENTE LOCAL AI · OLLAMA", cx))
+                    .child(
+                        div()
+                            .text_base()
+                            .font_semibold()
+                            .text_color(tokens.text)
+                            .child(format!("Diagnose {}", self.target.name)),
+                    )
+                    .child(
+                        div()
+                            .text_center()
+                            .text_xs()
+                            .text_color(tokens.muted)
+                            .child(
+                                "Assemble bounded, redacted status, events, and selected log excerpts and review everything locally before sending to Ollama.",
+                            ),
+                    )
+                    .child(
+                        Button::new("dock-open-pod-evidence")
+                            .icon(IconName::Bot)
+                            .label(if ready {
+                                "Prepare Pod evidence"
+                            } else {
+                                "Loading Pod details…"
+                            })
+                            .disabled(!ready)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_evidence(window, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn inspect_logs_button(pod: Entity<Self>, locked: bool) -> Button {
         Button::new("inspect-pod-logs")
             .label("Logs")

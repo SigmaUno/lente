@@ -22,7 +22,7 @@ use super::{
     },
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum ResourceKind {
     Overview,
     Pods,
@@ -36,7 +36,10 @@ pub(super) enum ResourceKind {
     Secrets,
     ResourceQuotas,
     LimitRanges,
+    HorizontalPodAutoscalers,
+    PodDisruptionBudgets,
     Services,
+    EndpointSlices,
     Endpoints,
     Ingresses,
     IngressClasses,
@@ -44,10 +47,16 @@ pub(super) enum ResourceKind {
     GatewayClasses,
     Gateways,
     HttpRoutes,
+    BackendTlsPolicies,
     GrpcRoutes,
+    ReferenceGrants,
+    TlsRoutes,
     PersistentVolumeClaims,
     PersistentVolumes,
     StorageClasses,
+    ResourceSlices,
+    DeviceClasses,
+    ResourceClaims,
     ServiceAccounts,
     ClusterRoles,
     Roles,
@@ -63,7 +72,7 @@ pub(super) enum ResourceKind {
 }
 
 impl ResourceKind {
-    pub(super) const ALL: [Self; 36] = [
+    pub(super) const ALL: [Self; 45] = [
         Self::Overview,
         Self::Pods,
         Self::Deployments,
@@ -76,7 +85,10 @@ impl ResourceKind {
         Self::Secrets,
         Self::ResourceQuotas,
         Self::LimitRanges,
+        Self::HorizontalPodAutoscalers,
+        Self::PodDisruptionBudgets,
         Self::Services,
+        Self::EndpointSlices,
         Self::Endpoints,
         Self::Ingresses,
         Self::IngressClasses,
@@ -84,10 +96,16 @@ impl ResourceKind {
         Self::GatewayClasses,
         Self::Gateways,
         Self::HttpRoutes,
+        Self::BackendTlsPolicies,
         Self::GrpcRoutes,
+        Self::ReferenceGrants,
+        Self::TlsRoutes,
         Self::PersistentVolumeClaims,
         Self::PersistentVolumes,
         Self::StorageClasses,
+        Self::ResourceSlices,
+        Self::DeviceClasses,
+        Self::ResourceClaims,
         Self::ServiceAccounts,
         Self::ClusterRoles,
         Self::Roles,
@@ -152,6 +170,24 @@ impl ResourceKind {
                 plural: "limitranges",
                 label: "Limit Ranges",
             },
+            Self::HorizontalPodAutoscalers => PinnedResource {
+                group: "autoscaling",
+                kind: "HorizontalPodAutoscaler",
+                plural: "horizontalpodautoscalers",
+                label: "Horizontal Pod Autoscalers",
+            },
+            Self::PodDisruptionBudgets => PinnedResource {
+                group: "policy",
+                kind: "PodDisruptionBudget",
+                plural: "poddisruptionbudgets",
+                label: "Pod Disruption Budgets",
+            },
+            Self::EndpointSlices => PinnedResource {
+                group: "discovery.k8s.io",
+                kind: "EndpointSlice",
+                plural: "endpointslices",
+                label: "Endpoint Slices",
+            },
             Self::Endpoints => PinnedResource {
                 group: "",
                 kind: "Endpoints",
@@ -194,11 +230,29 @@ impl ResourceKind {
                 plural: "httproutes",
                 label: "HTTP Routes",
             },
+            Self::BackendTlsPolicies => PinnedResource {
+                group: "gateway.networking.k8s.io",
+                kind: "BackendTLSPolicy",
+                plural: "backendtlspolicies",
+                label: "Backend TLS Policies",
+            },
             Self::GrpcRoutes => PinnedResource {
                 group: "gateway.networking.k8s.io",
                 kind: "GRPCRoute",
                 plural: "grpcroutes",
                 label: "gRPC Routes",
+            },
+            Self::ReferenceGrants => PinnedResource {
+                group: "gateway.networking.k8s.io",
+                kind: "ReferenceGrant",
+                plural: "referencegrants",
+                label: "Reference Grants",
+            },
+            Self::TlsRoutes => PinnedResource {
+                group: "gateway.networking.k8s.io",
+                kind: "TLSRoute",
+                plural: "tlsroutes",
+                label: "TLS Routes",
             },
             Self::PersistentVolumeClaims => PinnedResource {
                 group: "",
@@ -217,6 +271,24 @@ impl ResourceKind {
                 kind: "StorageClass",
                 plural: "storageclasses",
                 label: "Storage Classes",
+            },
+            Self::ResourceSlices => PinnedResource {
+                group: "resource.k8s.io",
+                kind: "ResourceSlice",
+                plural: "resourceslices",
+                label: "Resource Slices",
+            },
+            Self::DeviceClasses => PinnedResource {
+                group: "resource.k8s.io",
+                kind: "DeviceClass",
+                plural: "deviceclasses",
+                label: "Device Classes",
+            },
+            Self::ResourceClaims => PinnedResource {
+                group: "resource.k8s.io",
+                kind: "ResourceClaim",
+                plural: "resourceclaims",
+                label: "Resource Claims",
             },
             Self::ServiceAccounts => PinnedResource {
                 group: "",

@@ -89,7 +89,7 @@ impl PodPanel {
         let Details::Ready { uid, .. } = &self.details else {
             return;
         };
-        if self.tab != 0 || self.evidence.is_open() || !self.evidence.permits(uid) {
+        if self.evidence.is_open() || !self.evidence.permits(uid) {
             return;
         }
         self.evidence.review = Some(
@@ -116,7 +116,7 @@ impl PodPanel {
     }
 
     fn remove_log_excerpt(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tab != 0 || !self.evidence.is_open() || !self.logs.selected.contains(&id) {
+        if !self.evidence.is_open() || !self.logs.selected.contains(&id) {
             return;
         }
         self.logs.select(id, false);

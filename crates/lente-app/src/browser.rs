@@ -8,7 +8,7 @@ use std::{
 use gpui_kit::component::{
     ActiveTheme, Disableable, IconName, IndexPath, Selectable, StyledExt,
     alert::Alert,
-    button::Button,
+    button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
     resizable::resize_handle,
     scroll::Scrollbar,
@@ -50,6 +50,7 @@ mod configmap_panel;
 mod credential_approval;
 mod csv_export;
 mod deployment_panel;
+mod dock;
 mod events_refresh;
 mod file_export;
 mod generic_browser;
@@ -74,6 +75,7 @@ use config_update::ConfigUpdate;
 use credential_approval::CredentialApproval;
 use csv_export::CsvExport;
 use deployment_panel::{DeploymentPanel, DeploymentTarget};
+use dock::{DockResizeDrag, WorkbenchDock};
 use events_refresh::EventsRefresh;
 use generic_browser::GenericBrowser;
 use helm_view::HelmView;
@@ -228,12 +230,22 @@ impl Render for InspectorResizeDrag {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkspaceTab {
+    context: String,
+    kind: ResourceKind,
+}
+
+const MAX_OPEN_TABS: usize = 8;
+
 pub(crate) struct Browser {
     focus: FocusHandle,
     locale: Locale,
     sidebar_width: Pixels,
     inspector_width: Pixels,
     collapsed_sections: HashSet<&'static str>,
+    open_tabs: Vec<WorkspaceTab>,
+    dock: WorkbenchDock,
     contexts: Entity<SelectState<SearchableVec<String>>>,
     namespace_picker: Entity<SelectState<SearchableVec<String>>>,
     available_namespaces: Vec<String>,
@@ -342,7 +354,9 @@ impl Browser {
             locale: Locale::load(),
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             inspector_width: DEFAULT_INSPECTOR_WIDTH,
-            collapsed_sections: HashSet::new(),
+            collapsed_sections: chrome::DEFAULT_COLLAPSED_GROUPS.iter().copied().collect(),
+            open_tabs: Vec::new(),
+            dock: WorkbenchDock::default(),
             contexts,
             namespace_picker,
             available_namespaces: Vec::new(),
@@ -617,9 +631,65 @@ impl Browser {
             )
         });
         self.kind = choice.kind;
+        self.ensure_active_tab();
         (self.search_input, self._search_subscription) =
             Self::new_search_input(choice.search_text, window, cx);
         self.load_resources(false, cx);
+    }
+
+    fn ensure_active_tab(&mut self) {
+        let Some(context) = self.context.clone() else {
+            return;
+        };
+        let tab = WorkspaceTab {
+            context,
+            kind: self.kind,
+        };
+        if !self.open_tabs.contains(&tab) {
+            if self.open_tabs.len() >= MAX_OPEN_TABS {
+                self.open_tabs.remove(0);
+            }
+            self.open_tabs.push(tab);
+        }
+    }
+
+    fn activate_tab(&mut self, tab: &WorkspaceTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mutation_scope_locked(cx) {
+            return;
+        }
+        if self.context.as_deref() != Some(tab.context.as_str()) {
+            let target_ctx = tab.context.clone();
+            let target_kind = tab.kind;
+            if self.switch_context(Some(target_ctx.clone()), window, cx) {
+                self.contexts.update(cx, |picker, cx| {
+                    picker.set_selected_value(&target_ctx, window, cx);
+                });
+                if self.kind != target_kind {
+                    self.show_kind(target_kind, window, cx);
+                }
+            }
+        } else if self.kind != tab.kind {
+            self.show_kind(tab.kind, window, cx);
+        }
+    }
+
+    fn close_tab(&mut self, tab: &WorkspaceTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mutation_scope_locked(cx) || self.open_tabs.len() <= 1 {
+            return;
+        }
+        let Some(pos) = self.open_tabs.iter().position(|existing| existing == tab) else {
+            return;
+        };
+        let closing_active =
+            self.context.as_deref() == Some(tab.context.as_str()) && self.kind == tab.kind;
+        self.open_tabs.remove(pos);
+        if closing_active {
+            let fallback_idx = pos.min(self.open_tabs.len().saturating_sub(1));
+            if let Some(next) = self.open_tabs.get(fallback_idx).cloned() {
+                self.activate_tab(&next, window, cx);
+            }
+        }
+        cx.notify();
     }
 
     fn clear_scope_data(&mut self) {
@@ -872,6 +942,7 @@ impl Browser {
                 && matches!(self.view, BrowserView::Generic)
                 && self.generic.is_some();
             self.set_kind(kind, window, cx);
+            self.ensure_active_tab();
             if reuse_generic {
                 self.clear_pod(cx);
                 if let Some(generic) = self.generic.clone() {
@@ -2080,65 +2151,45 @@ impl Render for Browser {
                 )
             });
 
-        let workspace = div()
+        let item_count = match &self.view {
+            BrowserView::Ready(Resources::Pods(watch)) => watch.snapshot().map(|s| s.len()),
+            BrowserView::Ready(Resources::Deployments(items)) => Some(items.len()),
+            BrowserView::Ready(Resources::Services(items)) => Some(items.len()),
+            BrowserView::Ready(Resources::Namespaces(items)) => Some(items.len()),
+            BrowserView::Ready(Resources::Events(_, items)) => Some(items.len()),
+            BrowserView::Nodes(NodeView::Rows(rows)) => Some(rows.len()),
+            BrowserView::Secrets(SecretView::Rows(rows)) => Some(rows.len()),
+            BrowserView::Metrics(Ok(rows)) => Some(rows.len()),
+            _ => None,
+        };
+        let tokens = crate::ui::SurfaceTokens::from_app(cx);
+        let top_bar = self.top_tab_bar(scope_locked, cx).into_any_element();
+        let dock_open = self.dock.open;
+
+        let filter_bar = div()
+            .flex_shrink_0()
             .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .gap_3()
-            .p_4()
-            .child(self.workspace_header(no_context, scope_locked, cx))
-            .when_some(self.config_update_prompt(cx), |view, notice| {
-                view.child(notice)
-            })
-            .when_some(self.preferences.notice(), |view, notice| view.child(notice))
-            .when_some(self.config_error, |view, message| {
-                view.child(
-                    Alert::warning("kubeconfig-change-error", message)
-                        .title("Could not load kubeconfig"),
-                )
-            })
-            .when(self.invalid_namespace, |view| {
-                view.child(
-                    Alert::warning("invalid-namespace", NAMESPACE_ERROR).title("Invalid namespace"),
-                )
-            })
-            .when(self.kind == ResourceKind::Events, |view| {
-                view.child(
-                    div()
-                        .id("event-scope-control")
-                        .role(Role::Group)
-                        .aria_label("Events scope")
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .children(
-                            [EventScope::ActiveNamespace, EventScope::AllNamespaces].map(|scope| {
-                                Button::new(("events-scope", scope as usize))
-                                    .label(scope.label())
-                                    .selected(self.event_scope == scope)
-                                    .disabled(no_context || scope_locked)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_event_scope(scope, cx)
-                                    }))
-                            }),
-                        ),
-                )
-            })
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .pb_2()
+            .border_b_1()
+            .border_color(tokens.hairline)
             .child(
                 div()
+                    .flex_1()
+                    .min_w(px(260.))
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(div().min_w_0().flex_1().truncate().child(scope_label))
+                    .gap_2()
+                    .child(self.namespace_controls(no_context, scope_locked, cx))
                     .when(
                         !matches!(self.kind, ResourceKind::Generic | ResourceKind::Overview),
                         |bar| {
                             bar.child(
-                                div().min_w_0().flex_1().child(
+                                div().flex_1().min_w(px(160.)).max_w(px(320.)).child(
                                     Input::new(&self.search_input)
                                         .aria_label(format!("Search {} by name", self.kind.label()))
                                         .disabled(no_context),
@@ -2146,6 +2197,34 @@ impl Render for Browser {
                             )
                         },
                     )
+                    .when_some(item_count, |bar, count| {
+                        bar.child(
+                            div()
+                                .text_xs()
+                                .text_color(tokens.muted)
+                                .child(if count == 1 {
+                                    "1 item".to_owned()
+                                } else {
+                                    format!("{count} items")
+                                }),
+                        )
+                    })
+                    .when(item_count.is_none(), |bar| {
+                        bar.child(
+                            div()
+                                .text_xs()
+                                .text_color(tokens.muted)
+                                .truncate()
+                                .child(scope_label),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .when_some(watch, |bar, watch| {
                         let watch_color = if watch.stopped() {
                             theme.danger
@@ -2204,14 +2283,16 @@ impl Render for Browser {
                     )
                     .child(
                         Button::new("refresh-resources")
+                            .ghost()
                             .icon(IconName::RotateCw)
-                            .label(if watch.is_some() || self.resource_watch_status.is_some() {
+                            .tooltip(if watch.is_some() || self.resource_watch_status.is_some() {
                                 "Restart watch"
                             } else if self.kind.uses_generic_browser() {
                                 "Refresh discovery"
                             } else {
                                 "Refresh"
                             })
+                            .accessibility_label("Refresh resources")
                             .disabled(no_context || scope_locked || self.node_actions.applying())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let label = this.kind.label();
@@ -2224,7 +2305,56 @@ impl Render for Browser {
                                 );
                             })),
                     ),
-            )
+            );
+
+        let main_body = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .child(filter_bar)
+            .when_some(self.config_update_prompt(cx), |view, notice| {
+                view.child(notice)
+            })
+            .when_some(self.preferences.notice(), |view, notice| view.child(notice))
+            .when_some(self.config_error, |view, message| {
+                view.child(
+                    Alert::warning("kubeconfig-change-error", message)
+                        .title("Could not load kubeconfig"),
+                )
+            })
+            .when(self.invalid_namespace, |view| {
+                view.child(
+                    Alert::warning("invalid-namespace", NAMESPACE_ERROR).title("Invalid namespace"),
+                )
+            })
+            .when(self.kind == ResourceKind::Events, |view| {
+                view.child(
+                    div()
+                        .id("event-scope-control")
+                        .role(Role::Group)
+                        .aria_label("Events scope")
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .children(
+                            [EventScope::ActiveNamespace, EventScope::AllNamespaces].map(|scope| {
+                                Button::new(("events-scope", scope as usize))
+                                    .label(scope.label())
+                                    .selected(self.event_scope == scope)
+                                    .disabled(no_context || scope_locked)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_event_scope(scope, cx)
+                                    }))
+                            }),
+                        ),
+                )
+            })
             .when(
                 !matches!(self.kind, ResourceKind::Overview | ResourceKind::Helm),
                 |view| view.when_some(self.csv_export.notice(), |view, notice| view.child(notice)),
@@ -2240,7 +2370,23 @@ impl Render for Browser {
             })
             .child(results);
 
-        let tokens = crate::ui::SurfaceTokens::from_app(cx);
+        let dock_view = self.render_dock(window, cx);
+        let workspace = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(top_bar)
+            .child(main_body)
+            .when(dock_open, |col| {
+                col.child(
+                    resize_handle("dock-resize-handle", Axis::Vertical)
+                        .on_drag(DockResizeDrag, |drag, _, _, cx| cx.new(|_| drag.clone())),
+                )
+            })
+            .child(dock_view);
+
         div()
             .key_context(BROWSER_CONTEXT)
             .track_focus(&self.focus)
@@ -2264,6 +2410,13 @@ impl Render for Browser {
                         (viewport_w - this.sidebar_width - px(260.)).max(MIN_INSPECTOR_WIDTH);
                     this.inspector_width =
                         (viewport_w - event.event.position.x).clamp(MIN_INSPECTOR_WIDTH, max_w);
+                    cx.notify();
+                },
+            ))
+            .on_drag_move::<DockResizeDrag>(cx.listener(
+                |this, event: &DragMoveEvent<DockResizeDrag>, window, cx| {
+                    this.dock
+                        .resize_from_pointer(event.event.position.y, window.viewport_size().height);
                     cx.notify();
                 },
             ))

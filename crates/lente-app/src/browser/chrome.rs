@@ -1,5 +1,5 @@
 use gpui_kit::component::{
-    Disableable, IconName, Selectable, StyledExt,
+    Disableable, Icon, IconName, Selectable, StyledExt,
     button::{Button, ButtonVariants},
     input::Input,
     select::Select,
@@ -7,81 +7,130 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::{Browser, ResourceKind, command_palette::palette_button};
-use crate::ui::{SurfaceTokens, meta_chip, section_eyebrow};
+use super::{Browser, ResourceKind, command_palette::palette_button, dock::DockTab};
+use crate::ui::{SurfaceTokens, section_eyebrow};
 
-const SECTIONS: &[(&str, &[(ResourceKind, IconName)])] = &[
-    (
-        "CLUSTER",
-        &[
-            (ResourceKind::Overview, IconName::LayoutDashboard),
-            (ResourceKind::Nodes, IconName::HardDrive),
-            (ResourceKind::Namespaces, IconName::Folder),
-            (ResourceKind::Events, IconName::Bell),
-            (ResourceKind::Metrics, IconName::ChartPie),
+enum NavNode {
+    Item(ResourceKind, IconName),
+    Group {
+        id: &'static str,
+        label: &'static str,
+        icon: IconName,
+        children: &'static [ResourceKind],
+    },
+}
+
+const CLUSTER_TREE: &[NavNode] = &[
+    NavNode::Item(ResourceKind::Overview, IconName::LayoutDashboard),
+    NavNode::Item(ResourceKind::Applications, IconName::Frame),
+    NavNode::Item(ResourceKind::Nodes, IconName::HardDrive),
+    NavNode::Group {
+        id: "Workloads",
+        label: "Workloads",
+        icon: IconName::Cpu,
+        children: &[
+            ResourceKind::Pods,
+            ResourceKind::Deployments,
+            ResourceKind::DaemonSets,
+            ResourceKind::ReplicaSets,
+            ResourceKind::StatefulSets,
+            ResourceKind::Jobs,
+            ResourceKind::CronJobs,
         ],
-    ),
-    (
-        "WORKLOADS",
-        &[
-            (ResourceKind::Applications, IconName::Frame),
-            (ResourceKind::Pods, IconName::Cpu),
-            (ResourceKind::Deployments, IconName::GalleryVerticalEnd),
-            (ResourceKind::DaemonSets, IconName::Square),
-            (ResourceKind::ReplicaSets, IconName::Copy),
-            (ResourceKind::StatefulSets, IconName::HardDrive),
-            (ResourceKind::Jobs, IconName::Play),
-            (ResourceKind::CronJobs, IconName::Calendar),
+    },
+    NavNode::Group {
+        id: "Config",
+        label: "Config",
+        icon: IconName::Settings2,
+        children: &[
+            ResourceKind::ConfigMaps,
+            ResourceKind::Secrets,
+            ResourceKind::ResourceQuotas,
+            ResourceKind::LimitRanges,
         ],
-    ),
-    (
-        "CONFIG",
-        &[
-            (ResourceKind::ConfigMaps, IconName::FileText),
-            (ResourceKind::Secrets, IconName::EyeOff),
-            (ResourceKind::ResourceQuotas, IconName::ChartPie),
-            (ResourceKind::LimitRanges, IconName::Settings2),
-            (ResourceKind::Helm, IconName::Inbox),
-            (ResourceKind::Generic, IconName::Inspector),
+    },
+    NavNode::Group {
+        id: "Autoscaling",
+        label: "Autoscaling",
+        icon: IconName::ChevronsUpDown,
+        children: &[
+            ResourceKind::HorizontalPodAutoscalers,
+            ResourceKind::PodDisruptionBudgets,
         ],
-    ),
-    (
-        "NETWORK",
-        &[
-            (ResourceKind::Services, IconName::Network),
-            (ResourceKind::Endpoints, IconName::ArrowRight),
-            (ResourceKind::Ingresses, IconName::Globe),
-            (ResourceKind::IngressClasses, IconName::Map),
-            (ResourceKind::NetworkPolicies, IconName::Ban),
+    },
+    NavNode::Group {
+        id: "Network",
+        label: "Network",
+        icon: IconName::Network,
+        children: &[
+            ResourceKind::Services,
+            ResourceKind::EndpointSlices,
+            ResourceKind::Endpoints,
+            ResourceKind::Ingresses,
+            ResourceKind::IngressClasses,
+            ResourceKind::NetworkPolicies,
         ],
-    ),
-    (
-        "GATEWAY API",
-        &[
-            (ResourceKind::GatewayClasses, IconName::Map),
-            (ResourceKind::Gateways, IconName::Globe),
-            (ResourceKind::HttpRoutes, IconName::ExternalLink),
-            (ResourceKind::GrpcRoutes, IconName::Network),
+    },
+    NavNode::Group {
+        id: "Gateway API",
+        label: "Gateway API",
+        icon: IconName::Globe,
+        children: &[
+            ResourceKind::GatewayClasses,
+            ResourceKind::Gateways,
+            ResourceKind::HttpRoutes,
+            ResourceKind::BackendTlsPolicies,
+            ResourceKind::GrpcRoutes,
+            ResourceKind::ReferenceGrants,
+            ResourceKind::TlsRoutes,
         ],
-    ),
-    (
-        "STORAGE",
-        &[
-            (ResourceKind::PersistentVolumeClaims, IconName::FolderOpen),
-            (ResourceKind::PersistentVolumes, IconName::HardDrive),
-            (ResourceKind::StorageClasses, IconName::MemoryStick),
+    },
+    NavNode::Group {
+        id: "Storage",
+        label: "Storage",
+        icon: IconName::MemoryStick,
+        children: &[
+            ResourceKind::PersistentVolumeClaims,
+            ResourceKind::PersistentVolumes,
+            ResourceKind::StorageClasses,
         ],
-    ),
-    (
-        "ACCESS CONTROL",
-        &[
-            (ResourceKind::ServiceAccounts, IconName::CircleUser),
-            (ResourceKind::ClusterRoles, IconName::User),
-            (ResourceKind::Roles, IconName::User),
-            (ResourceKind::ClusterRoleBindings, IconName::Settings),
-            (ResourceKind::RoleBindings, IconName::Settings),
+    },
+    NavNode::Group {
+        id: "Device Resources",
+        label: "Device Resources",
+        icon: IconName::HardDrive,
+        children: &[
+            ResourceKind::ResourceSlices,
+            ResourceKind::DeviceClasses,
+            ResourceKind::ResourceClaims,
         ],
-    ),
+    },
+    NavNode::Item(ResourceKind::Namespaces, IconName::Folder),
+    NavNode::Item(ResourceKind::Events, IconName::Bell),
+    NavNode::Item(ResourceKind::Helm, IconName::Inbox),
+    NavNode::Group {
+        id: "Access Control",
+        label: "Access Control",
+        icon: IconName::CircleUser,
+        children: &[
+            ResourceKind::ServiceAccounts,
+            ResourceKind::ClusterRoles,
+            ResourceKind::Roles,
+            ResourceKind::ClusterRoleBindings,
+            ResourceKind::RoleBindings,
+        ],
+    },
+    NavNode::Item(ResourceKind::Metrics, IconName::ChartPie),
+    NavNode::Item(ResourceKind::Generic, IconName::Inspector),
+];
+
+/// Sections that start collapsed so the cluster tree stays compact and scannable
+/// on first open (any section containing the active resource auto-expands).
+pub(super) const DEFAULT_COLLAPSED_GROUPS: &[&str] = &[
+    "Autoscaling",
+    "Gateway API",
+    "Device Resources",
+    "Access Control",
 ];
 
 impl Browser {
@@ -95,14 +144,20 @@ impl Browser {
         let tokens = SurfaceTokens::from_app(cx);
         let accent = tokens.accent;
         let width = if window.viewport_size().width < px(850.) {
-            self.sidebar_width.min(px(176.))
+            self.sidebar_width.min(px(184.))
         } else {
             self.sidebar_width
         };
+        let clusters: Vec<String> = self
+            .kubeconfig
+            .as_ref()
+            .map(|loaded| loaded.config.contexts())
+            .unwrap_or_default();
+
         div()
             .id("navigation-sidebar")
             .role(Role::Region)
-            .aria_label("Cluster navigation")
+            .aria_label("Cluster navigator")
             .w(width)
             .flex_shrink_0()
             .flex()
@@ -110,73 +165,64 @@ impl Browser {
             .bg(tokens.sidebar)
             .child(
                 div()
+                    .h(px(38.))
                     .flex_shrink_0()
                     .px_3()
-                    .py_3()
                     .border_b_1()
                     .border_color(tokens.hairline)
                     .flex()
-                    .flex_col()
-                    .gap_2p5()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
                             .gap_2()
                             .child(
                                 div()
+                                    .size_5()
+                                    .rounded_md()
+                                    .bg(accent.opacity(0.16))
+                                    .border_1()
+                                    .border_color(accent.opacity(0.32))
+                                    .text_color(accent)
                                     .flex()
                                     .items_center()
-                                    .gap_2()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .size_6()
-                                            .rounded_md()
-                                            .bg(accent.opacity(0.16))
-                                            .border_1()
-                                            .border_color(accent.opacity(0.32))
-                                            .text_color(accent)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(IconName::Network),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .min_w_0()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_semibold()
-                                                    .line_height(px(16.))
-                                                    .text_color(tokens.text)
-                                                    .child("Lente"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(tokens.muted)
-                                                    .truncate()
-                                                    .child("Kubernetes studio"),
-                                            ),
-                                    ),
+                                    .justify_center()
+                                    .child(IconName::Network),
                             )
-                            .child(div().size_2().flex_shrink_0().rounded_full().bg(
-                                if no_context {
-                                    tokens.muted.opacity(0.5)
-                                } else {
-                                    tokens.success
-                                },
-                            )),
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(tokens.text)
+                                    .child("Navigator"),
+                            ),
                     )
+                    .child(
+                        div()
+                            .size_2()
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(if no_context {
+                                tokens.muted.opacity(0.45)
+                            } else {
+                                tokens.success
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(tokens.hairline)
                     .child(
                         Select::new(&self.contexts)
                             .w_full()
-                            .placeholder("Choose context")
+                            .placeholder("Local Kubeconfigs")
                             .accessibility_label("Kubernetes context")
                             .disabled(self.kubeconfig.is_none() || scope_locked),
                     ),
@@ -187,135 +233,126 @@ impl Browser {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .px_2()
-                    .py_2p5()
+                    .px_1p5()
+                    .py_2()
                     .flex()
                     .flex_col()
-                    .gap_3()
-                    .children(SECTIONS.iter().enumerate().map(
-                        |(section_idx, (section, entries))| {
-                            let section_name = *section;
-                            let collapsed = self.collapsed_sections.contains(section_name);
-                            div()
-                                .flex_shrink_0()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .child(
-                                    Button::new(("sidebar-section", section_idx))
-                                        .ghost()
-                                        .w_full()
-                                        .h_6()
-                                        .px_1p5()
-                                        .rounded_md()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_semibold()
-                                                        .text_color(tokens.muted.opacity(0.85))
-                                                        .child(section_name),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .text_color(tokens.muted.opacity(0.65))
-                                                        .child(if collapsed {
-                                                            IconName::ChevronRight
-                                                        } else {
-                                                            IconName::ChevronDown
-                                                        }),
-                                                ),
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if !this.collapsed_sections.remove(section_name) {
-                                                this.collapsed_sections.insert(section_name);
-                                            }
-                                            cx.notify();
-                                        })),
-                                )
-                                .when(!collapsed, |group| {
-                                    group.children(entries.iter().cloned().map(|(kind, icon)| {
-                                        let active = self.kind == kind;
-                                        Button::new(("resource-navigation", kind as usize))
-                                            .ghost()
+                    .gap_1()
+                    .child(
+                        div()
+                            .px_1p5()
+                            .pb_1()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(tokens.muted)
+                            .child(Icon::new(IconName::FolderOpen).text_color(tokens.muted))
+                            .child("Local Kubeconfigs"),
+                    )
+                    .children(clusters.into_iter().enumerate().map(|(idx, cluster_name)| {
+                        let is_active = self.context.as_deref() == Some(cluster_name.as_str());
+                        let target = cluster_name.clone();
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                Button::new(("nav-cluster", idx))
+                                    .ghost()
+                                    .w_full()
+                                    .h_7()
+                                    .px_1p5()
+                                    .rounded_md()
+                                    .disabled(scope_locked)
+                                    .when(is_active, |btn| btn.bg(tokens.pane.opacity(0.65)))
+                                    .child(
+                                        div()
                                             .w_full()
-                                            .h_7()
-                                            .rounded_md()
-                                            .selected(active)
-                                            .disabled(no_context || scope_locked)
-                                            .accessibility_label(kind.label())
-                                            .when(active, |button| {
-                                                button
-                                                    .bg(tokens.pane_elevated)
-                                                    .border_1()
-                                                    .border_color(tokens.hairline_strong)
-                                                    .text_color(tokens.text)
-                                            })
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_1p5()
                                             .child(
                                                 div()
-                                                    .w_full()
+                                                    .min_w_0()
+                                                    .flex_1()
                                                     .flex()
                                                     .items_center()
-                                                    .gap_2()
+                                                    .gap_1p5()
                                                     .child(
-                                                        div().w(px(2.5)).h_3p5().rounded_full().bg(
-                                                            if active {
-                                                                accent
-                                                            } else {
-                                                                transparent_black()
-                                                            },
-                                                        ),
+                                                        Icon::new(if is_active {
+                                                            IconName::ChevronDown
+                                                        } else {
+                                                            IconName::ChevronRight
+                                                        })
+                                                        .text_color(tokens.muted),
                                                     )
+                                                    .child(Icon::new(IconName::Globe).text_color(
+                                                        if is_active {
+                                                            accent
+                                                        } else {
+                                                            tokens.muted
+                                                        },
+                                                    ))
                                                     .child(
                                                         div()
-                                                            .flex()
-                                                            .text_color(if active {
-                                                                accent
-                                                            } else {
-                                                                tokens.muted
-                                                            })
-                                                            .child(icon),
-                                                    )
-                                                    .child(
-                                                        div()
+                                                            .min_w_0()
                                                             .truncate()
                                                             .text_xs()
-                                                            .when(active, |label| {
-                                                                label.font_semibold()
+                                                            .when(is_active, |t| {
+                                                                t.font_semibold()
+                                                                    .text_color(tokens.text)
                                                             })
-                                                            .when(!active, |label| {
-                                                                label.text_color(
-                                                                    tokens.text.opacity(0.88),
+                                                            .when(!is_active, |t| {
+                                                                t.text_color(
+                                                                    tokens.text.opacity(0.82),
                                                                 )
                                                             })
-                                                            .child(kind.label()),
+                                                            .child(cluster_name),
                                                     ),
                                             )
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.show_kind(kind, window, cx);
-                                            }))
-                                    }))
-                                })
-                        },
-                    ))
+                                            .when(is_active, |row| {
+                                                row.child(
+                                                    div()
+                                                        .size(px(6.))
+                                                        .flex_shrink_0()
+                                                        .rounded_full()
+                                                        .bg(tokens.success),
+                                                )
+                                            }),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if this.switch_context(Some(target.clone()), window, cx) {
+                                            this.contexts.update(cx, |picker, cx| {
+                                                picker.set_selected_value(&target, window, cx);
+                                            });
+                                        }
+                                    })),
+                            )
+                            .when(is_active, |cluster_node| {
+                                cluster_node.child(self.render_cluster_tree(
+                                    no_context,
+                                    scope_locked,
+                                    cx,
+                                ))
+                            })
+                    }))
                     .when_some(self.kubeconfig.as_ref(), |nav, loaded| {
                         nav.child(
                             div()
                                 .flex_shrink_0()
+                                .mt_2()
                                 .border_t_1()
                                 .border_color(tokens.hairline)
-                                .pt_2p5()
+                                .pt_2()
                                 .flex()
                                 .flex_col()
-                                .gap_2()
-                                .child(section_eyebrow("PINNED CONTEXTS", cx))
+                                .gap_1p5()
+                                .child(section_eyebrow("PINNED", cx))
                                 .child(self.context_hotbar(&loaded.hotbar, cx))
                                 .child(self.hotbar_preference_controls(cx)),
                         )
@@ -323,149 +360,341 @@ impl Browser {
             )
     }
 
-    pub(super) fn workspace_header(
+    fn render_cluster_tree(
         &self,
         no_context: bool,
         scope_locked: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let tokens = SurfaceTokens::from_app(cx);
-        let dot_color = if no_context {
-            tokens.muted
-        } else {
-            tokens.success
-        };
-        let active_namespace = self
-            .effective_namespace
-            .as_deref()
-            .filter(|ns| !ns.is_empty());
-
+        let accent = tokens.accent;
         div()
-            .flex_shrink_0()
+            .ml_3()
+            .pl_2()
+            .border_l_1()
+            .border_color(tokens.hairline)
             .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .pb_3()
+            .flex_col()
+            .gap_0p5()
+            .children(
+                CLUSTER_TREE
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, node)| match node {
+                        NavNode::Item(kind, icon) => {
+                            let kind = *kind;
+                            let active = self.kind == kind;
+                            Button::new(("resource-navigation", kind as usize))
+                                .ghost()
+                                .w_full()
+                                .h_7()
+                                .px_1p5()
+                                .rounded_md()
+                                .selected(active)
+                                .disabled(no_context || scope_locked)
+                                .accessibility_label(kind.label())
+                                .when(active, |btn| {
+                                    btn.bg(tokens.pane_elevated)
+                                        .border_1()
+                                        .border_color(tokens.hairline_strong)
+                                        .text_color(tokens.text)
+                                })
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(Icon::new(icon.clone()).text_color(if active {
+                                            accent
+                                        } else {
+                                            tokens.muted
+                                        }))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_xs()
+                                                .when(active, |l| l.font_semibold())
+                                                .when(!active, |l| {
+                                                    l.text_color(tokens.text.opacity(0.86))
+                                                })
+                                                .child(kind.label()),
+                                        ),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.show_kind(kind, window, cx);
+                                }))
+                                .into_any_element()
+                        }
+                        NavNode::Group {
+                            id,
+                            label,
+                            icon,
+                            children,
+                        } => {
+                            let group_id = *id;
+                            let contains_active = children.contains(&self.kind);
+                            let collapsed =
+                                self.collapsed_sections.contains(group_id) && !contains_active;
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    Button::new(("nav-group", idx))
+                                        .ghost()
+                                        .w_full()
+                                        .h_7()
+                                        .px_1()
+                                        .rounded_md()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    Icon::new(if collapsed {
+                                                        IconName::ChevronRight
+                                                    } else {
+                                                        IconName::ChevronDown
+                                                    })
+                                                    .text_color(tokens.muted.opacity(0.75)),
+                                                )
+                                                .child(Icon::new(icon.clone()).text_color(
+                                                    if contains_active {
+                                                        accent
+                                                    } else {
+                                                        tokens.muted
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .when(contains_active, |t| {
+                                                            t.font_semibold()
+                                                                .text_color(tokens.text)
+                                                        })
+                                                        .when(!contains_active, |t| {
+                                                            t.text_color(tokens.text.opacity(0.86))
+                                                        })
+                                                        .child(*label),
+                                                ),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.collapsed_sections.remove(group_id) {
+                                                this.collapsed_sections.insert(group_id);
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .when(!collapsed, |group| {
+                                    group.child(
+                                        div()
+                                            .ml_3()
+                                            .pl_2()
+                                            .border_l_1()
+                                            .border_color(tokens.hairline)
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .children(children.iter().copied().map(|kind| {
+                                                let active = self.kind == kind;
+                                                Button::new(("resource-navigation", kind as usize))
+                                                    .ghost()
+                                                    .w_full()
+                                                    .h_7()
+                                                    .px_2()
+                                                    .rounded_md()
+                                                    .selected(active)
+                                                    .disabled(no_context || scope_locked)
+                                                    .accessibility_label(kind.label())
+                                                    .when(active, |btn| {
+                                                        btn.bg(tokens.pane_elevated)
+                                                            .border_1()
+                                                            .border_color(tokens.hairline_strong)
+                                                            .text_color(tokens.text)
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .child(
+                                                                div()
+                                                                    .w(px(2.5))
+                                                                    .h_3()
+                                                                    .rounded_full()
+                                                                    .bg(if active {
+                                                                        accent
+                                                                    } else {
+                                                                        transparent_black()
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .truncate()
+                                                                    .text_xs()
+                                                                    .when(active, |l| {
+                                                                        l.font_semibold()
+                                                                    })
+                                                                    .when(!active, |l| {
+                                                                        l.text_color(
+                                                                            tokens
+                                                                                .text
+                                                                                .opacity(0.84),
+                                                                        )
+                                                                    })
+                                                                    .child(kind.label()),
+                                                            ),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.show_kind(kind, window, cx);
+                                                        },
+                                                    ))
+                                            })),
+                                    )
+                                })
+                                .into_any_element()
+                        }
+                    }),
+            )
+    }
+
+    /// Top Lens-style browser tab bar (`Ingresses - do-fra1-k8s-sigmauno ×`)
+    /// plus quick Terminal / AI dock buttons and Command Palette trigger.
+    pub(super) fn top_tab_bar(&self, scope_locked: bool, cx: &Context<Self>) -> impl IntoElement {
+        let tokens = SurfaceTokens::from_app(cx);
+        let active_ctx = self.context.as_deref();
+        div()
+            .h(px(38.))
+            .flex_shrink_0()
+            .px_2()
+            .bg(tokens.sidebar)
             .border_b_1()
             .border_color(tokens.hairline)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(180.))
+                    .min_w_0()
                     .flex()
-                    .flex_col()
+                    .items_center()
                     .gap_1()
-                    .child(
+                    .overflow_hidden()
+                    .children(self.open_tabs.iter().enumerate().map(|(idx, tab)| {
+                        let is_active =
+                            active_ctx == Some(tab.context.as_str()) && self.kind == tab.kind;
+                        let select_tab = tab.clone();
+                        let close_tab = tab.clone();
+                        let title = format!("{} - {}", tab.kind.label(), tab.context);
                         div()
+                            .id(("workspace-tab", idx))
                             .flex()
                             .items_center()
+                            .h(px(28.))
+                            .pl_2p5()
+                            .pr_1()
                             .gap_1p5()
-                            .text_xs()
-                            .text_color(tokens.muted)
+                            .rounded_md()
+                            .bg(if is_active {
+                                tokens.canvas
+                            } else {
+                                transparent_black()
+                            })
+                            .border_1()
+                            .border_color(if is_active {
+                                tokens.hairline_strong
+                            } else {
+                                transparent_black()
+                            })
                             .child(
-                                div()
-                                    .size(px(6.))
-                                    .flex_shrink_0()
-                                    .rounded_full()
-                                    .bg(dot_color),
+                                Button::new(("workspace-tab-select", idx))
+                                    .ghost()
+                                    .h_5()
+                                    .px_0p5()
+                                    .disabled(scope_locked)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .text_xs()
+                                            .text_color(if is_active {
+                                                tokens.text
+                                            } else {
+                                                tokens.muted
+                                            })
+                                            .child(div().size(px(6.)).rounded_full().bg(
+                                                if is_active {
+                                                    tokens.accent
+                                                } else {
+                                                    tokens.muted.opacity(0.45)
+                                                },
+                                            ))
+                                            .child(title),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.activate_tab(&select_tab, window, cx);
+                                    })),
                             )
-                            .child(
-                                div().truncate().font_family("monospace").child(
-                                    self.context
-                                        .clone()
-                                        .unwrap_or_else(|| "No active context".into()),
-                                ),
-                            )
-                            .when_some(active_namespace, |row, ns| {
-                                row.child(div().text_color(tokens.muted.opacity(0.5)).child("/"))
-                                    .child(meta_chip(ns.to_owned(), cx))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_semibold()
-                            .text_color(tokens.text)
-                            .child(self.kind.label()),
-                    ),
+                            .when(self.open_tabs.len() > 1, |pill| {
+                                pill.child(
+                                    Button::new(("workspace-tab-close", idx))
+                                        .ghost()
+                                        .h_5()
+                                        .w_5()
+                                        .icon(IconName::Close)
+                                        .accessibility_label("Close tab")
+                                        .disabled(scope_locked)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.close_tab(&close_tab, window, cx);
+                                        })),
+                                )
+                            })
+                    })),
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
-                    .flex_wrap()
                     .items_center()
-                    .gap_2()
-                    .when(!self.custom_namespace_open, |bar| {
-                        bar.child(
-                            div().w(px(196.)).child(
-                                Select::new(&self.namespace_picker)
-                                    .w_full()
-                                    .placeholder("Choose namespace")
-                                    .accessibility_label("Kubernetes namespace")
-                                    .disabled(no_context || scope_locked),
-                            ),
-                        )
-                    })
-                    .when(self.custom_namespace_open, |bar| {
-                        bar.child(
-                            div().w(px(164.)).child(
-                                Input::new(&self.namespace_input)
-                                    .aria_label("Custom namespace override")
-                                    .disabled(no_context || scope_locked),
-                            ),
-                        )
-                        .child(
-                            Button::new("apply-namespace")
-                                .ghost()
-                                .label("Apply")
-                                .disabled(no_context || scope_locked)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.apply_namespace(window, cx);
-                                })),
-                        )
-                    })
-                    .when(self.namespace_override.is_some(), |bar| {
-                        bar.child(
-                            Button::new("reset-namespace")
-                                .ghost()
-                                .icon(IconName::Close)
-                                .tooltip("Reset to context default namespace")
-                                .accessibility_label("Reset to context default namespace")
-                                .disabled(no_context || scope_locked)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.set_namespace(None, window, cx);
-                                })),
-                        )
-                    })
+                    .gap_1()
                     .child(
-                        Button::new("toggle-custom-namespace")
+                        Button::new("topbar-terminal")
                             .ghost()
-                            .icon(if self.custom_namespace_open {
-                                IconName::Folder
-                            } else {
-                                IconName::Settings2
-                            })
-                            .tooltip(if self.custom_namespace_open {
-                                "Pick from available namespaces"
-                            } else {
-                                "Enter custom namespace name"
-                            })
-                            .accessibility_label(if self.custom_namespace_open {
-                                "Pick from available namespaces"
-                            } else {
-                                "Enter custom namespace name"
-                            })
-                            .disabled(no_context || scope_locked)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.custom_namespace_open = !this.custom_namespace_open;
-                                if this.custom_namespace_open {
-                                    this.namespace_input
-                                        .update(cx, |input, cx| input.focus(window, cx));
+                            .h_7()
+                            .icon(IconName::SquareTerminal)
+                            .label("Terminal")
+                            .selected(self.dock.open && self.dock.active == DockTab::Terminal)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.dock.open && this.dock.active == DockTab::Terminal {
+                                    this.dock.toggle_open();
                                 } else {
-                                    this.namespace_picker
-                                        .update(cx, |picker, cx| picker.focus(window, cx));
+                                    this.dock.open_tab(DockTab::Terminal);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("topbar-ai")
+                            .ghost()
+                            .h_7()
+                            .icon(IconName::Bot)
+                            .label("AI")
+                            .selected(self.dock.open && self.dock.active == DockTab::Ai)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.dock.open && this.dock.active == DockTab::Ai {
+                                    this.dock.toggle_open();
+                                } else {
+                                    this.dock.open_tab(DockTab::Ai);
                                 }
                                 cx.notify();
                             })),
@@ -475,6 +704,98 @@ impl Browser {
                             this.open_command_palette(window, cx);
                         },
                     ))),
+            )
+    }
+
+    /// Compact inline namespace picker + optional custom override toggle used
+    /// inside the single-row Lens filter bar.
+    pub(super) fn namespace_controls(
+        &self,
+        no_context: bool,
+        scope_locked: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .when(!self.custom_namespace_open, |bar| {
+                bar.child(
+                    div().w(px(192.)).child(
+                        Select::new(&self.namespace_picker)
+                            .w_full()
+                            .placeholder("Choose namespace")
+                            .accessibility_label("Kubernetes namespace")
+                            .disabled(no_context || scope_locked),
+                    ),
+                )
+            })
+            .when(self.custom_namespace_open, |bar| {
+                bar.child(
+                    div().w(px(164.)).child(
+                        Input::new(&self.namespace_input)
+                            .aria_label("Custom namespace override")
+                            .disabled(no_context || scope_locked),
+                    ),
+                )
+                .child(
+                    Button::new("apply-namespace")
+                        .ghost()
+                        .label("Apply")
+                        .disabled(no_context || scope_locked)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.apply_namespace(window, cx);
+                        })),
+                )
+            })
+            .when(self.namespace_override.is_some(), |bar| {
+                bar.child(
+                    Button::new("reset-namespace")
+                        .ghost()
+                        .h_7()
+                        .w_7()
+                        .icon(IconName::Close)
+                        .tooltip("Reset to context default namespace")
+                        .accessibility_label("Reset to context default namespace")
+                        .disabled(no_context || scope_locked)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_namespace(None, window, cx);
+                        })),
+                )
+            })
+            .child(
+                Button::new("toggle-custom-namespace")
+                    .ghost()
+                    .h_7()
+                    .w_7()
+                    .icon(if self.custom_namespace_open {
+                        IconName::Folder
+                    } else {
+                        IconName::Settings2
+                    })
+                    .tooltip(if self.custom_namespace_open {
+                        "Pick from available namespaces"
+                    } else {
+                        "Enter custom namespace name"
+                    })
+                    .accessibility_label(if self.custom_namespace_open {
+                        "Pick from available namespaces"
+                    } else {
+                        "Enter custom namespace name"
+                    })
+                    .disabled(no_context || scope_locked)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.custom_namespace_open = !this.custom_namespace_open;
+                        if this.custom_namespace_open {
+                            this.namespace_input
+                                .update(cx, |input, cx| input.focus(window, cx));
+                        } else {
+                            this.namespace_picker
+                                .update(cx, |picker, cx| picker.focus(window, cx));
+                        }
+                        cx.notify();
+                    })),
             )
     }
 }

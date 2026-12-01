@@ -294,7 +294,7 @@ impl Generation {
 
 impl PodPanel {
     fn generate_explanation(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.tab != 0
+        if !self.evidence.is_open()
             || self.evidence.generation.running()
             || !matches!(&self.details, Details::Ready { uid, .. } if self.evidence.permits(uid))
         {
